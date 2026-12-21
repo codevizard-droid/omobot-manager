@@ -10,6 +10,7 @@ import html
 import json
 import logging
 import os
+import re
 import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -166,8 +167,14 @@ awaiting_join_reply: set[int] = set()
 # Адміністратори, які зараз вводять новий текст вітального повідомлення
 awaiting_welcome: set[int] = set()
 
-# Медіа на модерації: request_id -> {user_id, label, media_type, path, admin_caption, status}
+# Медіа на модерації: "chat_id:message_id" повідомлення-прев'ю -> дані матеріалу
 pending_media: dict[str, dict] = {}
+
+# Захист від повторного/паралельного натискання кнопок
+join_processed: set[str] = set()
+join_in_progress: set[str] = set()
+media_processed: set[str] = set()
+media_in_progress: set[str] = set()
 
 
 # ---------------------------------------------------------------------------
@@ -441,10 +448,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             [
                 [
                     InlineKeyboardButton(
-                        "✅ Одобрить", callback_data=f"join:approve:{request_id}"
+                        "✅ Одобрить", callback_data=f"join:approve:{user.id}"
                     ),
                     InlineKeyboardButton(
-                        "❌ Отклонить", callback_data=f"join:reject:{request_id}"
+                        "❌ Отклонить", callback_data=f"join:reject:{user.id}"
                     ),
                 ]
             ]
@@ -524,28 +531,19 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         [
             [
                 InlineKeyboardButton(
-                    "✅ Опубликовать", callback_data=f"media:approve:{request_id}"
+                    "✅ Опубликовать", callback_data=f"media:approve:{user.id}"
                 ),
                 InlineKeyboardButton(
-                    "❌ Отклонить", callback_data=f"media:reject:{request_id}"
+                    "❌ Отклонить", callback_data=f"media:reject:{user.id}"
                 ),
             ]
         ]
     )
 
-    pending_media[request_id] = {
-        "user_id": user.id,
-        "label": label,
-        "media_type": media_type,
-        "path": str(path),
-        "admin_caption": admin_caption,
-        "status": "pending",
-    }
-
     sent = 0
     for admin_id in sorted(ADMIN_IDS):
         try:
-            await send_media(
+            preview = await send_media(
                 context.bot,
                 admin_id,
                 media_type,
@@ -553,12 +551,19 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 caption=admin_caption,
                 reply_markup=keyboard,
             )
+            pending_media[f"{admin_id}:{preview.message_id}"] = {
+                "user_id": user.id,
+                "label": label,
+                "media_type": media_type,
+                "path": str(path),
+                "admin_caption": admin_caption,
+                "status": "pending",
+            }
             sent += 1
         except TelegramError as exc:
             logger.warning("Не вдалося надіслати медіа адміністратору %s: %s", admin_id, exc)
 
     if sent == 0:
-        pending_media.pop(request_id, None)
         remove_media_file(str(path))
         await message.reply_text(
             "❌ Не удалось передать материал на проверку. Попробуйте позже."
@@ -604,7 +609,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if category == "media":
-        await query.answer()
         await handle_media_action(query, action, payload, context)
         return
 
@@ -665,197 +669,397 @@ async def handle_settings_action(query, action: str, context) -> None:
         return
 
 
+def _callback_message_key(query) -> str:
+    """Унікальний ключ повідомлення з кнопками (для захисту від подвійного натискання)."""
+    msg = getattr(query, "message", None)
+    if msg is not None:
+        chat = getattr(msg, "chat", None)
+        chat_id = getattr(chat, "id", None) if chat is not None else None
+        if chat_id is None:
+            chat_id = getattr(msg, "chat_id", None)
+        message_id = getattr(msg, "message_id", None)
+        if isinstance(chat_id, int) and isinstance(message_id, int):
+            return f"{chat_id}:{message_id}"
+    return f"callback:{getattr(query, 'id', 'unknown')}"
+
+
+def _message_html_text(message) -> str:
+    if message is None:
+        return ""
+    try:
+        text_html = message.text_html
+        if isinstance(text_html, str) and text_html:
+            return text_html
+    except (AttributeError, TypeError, ValueError):
+        pass
+    text = getattr(message, "text", None)
+    return html.escape(text, quote=False) if isinstance(text, str) else ""
+
+
+def _message_html_caption(message) -> str:
+    if message is None:
+        return ""
+    try:
+        caption_html = message.caption_html
+        if isinstance(caption_html, str) and caption_html:
+            return caption_html
+    except (AttributeError, TypeError, ValueError):
+        pass
+    caption = getattr(message, "caption", None)
+    return html.escape(caption, quote=False) if isinstance(caption, str) else ""
+
+
+def _resolve_user_id(payload: str, message, fallback: int | None = None) -> int | None:
+    """Визначити ID користувача з callback_data або з тексту/підпису повідомлення.
+
+    Потрібно для сумісності зі старими кнопками, де в callback_data був request_id,
+    а також для роботи після перезапуску процесу, коли оперативна пам'ять очистилась.
+    """
+    try:
+        uid = int(payload)
+        if uid > 0:
+            return uid
+    except (TypeError, ValueError):
+        pass
+    if fallback and fallback > 0:
+        return int(fallback)
+
+    chunks: list[str] = []
+    if message is not None:
+        for value in (
+            getattr(message, "text", None),
+            getattr(message, "caption", None),
+            _message_html_text(message),
+            _message_html_caption(message),
+        ):
+            if isinstance(value, str) and value:
+                chunks.append(value)
+    for chunk in chunks:
+        match = re.search(r"ID:\s*(?:<code>)?(-?\d+)", chunk)
+        if match:
+            uid = int(match.group(1))
+            if uid > 0:
+                return uid
+    return None
+
+
+def _active_join_request_by_payload(payload: str) -> tuple[str | None, dict | None]:
+    request = join_requests.get(payload)
+    if request and request.get("status") in ("pending", "processing"):
+        return payload, request
+    return None, None
+
+
+def _active_join_request(user_id: int) -> tuple[str | None, dict | None]:
+    request_id = user_join_request.get(user_id)
+    request = join_requests.get(request_id) if request_id else None
+    if request and request.get("status") in ("pending", "processing"):
+        return request_id, request
+    for rid, candidate in join_requests.items():
+        if candidate.get("user_id") == user_id and candidate.get("status") in (
+            "pending",
+            "processing",
+        ):
+            return rid, candidate
+    return None, None
+
+
 async def handle_join_action(
-    query, action: str, request_id: str, context: ContextTypes.DEFAULT_TYPE
+    query, action: str, payload: str, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    request = join_requests.get(request_id)
-    if not request or request.get("status") != "pending":
+    if action not in ("approve", "reject"):
+        await query.answer()
+        return
+
+    key = _callback_message_key(query)
+    if key in join_processed or key in join_in_progress:
         await query.answer("Заявка уже обработана.", show_alert=True)
         return
 
+    request_id, request = _active_join_request_by_payload(payload)
+    user_id = _resolve_user_id(
+        payload, query.message, request.get("user_id") if request else None
+    )
+    if user_id is None:
+        await query.answer("Некорректные данные заявки.", show_alert=True)
+        return
+
     await query.answer()
-    request["status"] = "processing"
-    user_id = request["user_id"]
-    label = request["label"]
-    base_text = request["admin_text"]
-
-    if action == "reject":
-        request["status"] = "rejected"
-        user_join_request.pop(user_id, None)
-        try:
-            await context.bot.send_message(
-                chat_id=user_id,
-                text="❌ К сожалению, ваша заявка на вступление отклонена.",
-            )
-        except TelegramError as exc:
-            logger.warning("Не вдалося повідомити користувача %s: %s", user_id, exc)
-        await _edit_admin_text(query, base_text + "\n\n❌ <b>Отклонено</b>")
-        return
-
-    if action != "approve":
-        request["status"] = "pending"
-        return
-
-    if not CHAT_ID:
-        request["status"] = "pending"
-        await notify_admins(
-            context,
-            "❌ <b>CHAT_ID не настроен.</b> Добавьте переменную среды "
-            "<code>CHAT_ID</code> (или <code>CHANNEL_ID</code>) с числовым ID чата/канала.",
-        )
-        return
-
-    # 1. Перевіряємо, чи користувач у чорному списку чату.
-    was_banned = False
+    join_in_progress.add(key)
     try:
-        member = await context.bot.get_chat_member(chat_id=CHAT_ID, user_id=user_id)
-        was_banned = member.status == ChatMemberStatus.BANNED
-    except TelegramError as exc:
-        logger.warning("get_chat_member для %s: %s", user_id, exc)
+        request_id, request = _active_join_request(user_id)
+        if request is not None:
+            request["status"] = "processing"
 
-    # 2. Якщо в ЧС — намагаємося вилучити з чорного списку.
-    if was_banned:
-        try:
-            await context.bot.unban_chat_member(
-                chat_id=CHAT_ID, user_id=user_id, only_if_banned=True
+        label = request.get("label") if request else None
+        if not label:
+            # Після перезапуску процесу дані заявки могли зникнути з пам'яті —
+            # отримуємо ім'я користувача напряму з Telegram.
+            try:
+                chat = await context.bot.get_chat(user_id)
+                label = user_label(
+                    getattr(chat, "username", None),
+                    getattr(chat, "full_name", None)
+                    or getattr(chat, "first_name", None),
+                )
+            except TelegramError:
+                label = f"ID <code>{user_id}</code>"
+
+        base_text = request.get("admin_text") if request else _message_html_text(query.message)
+        if not base_text:
+            base_text = (
+                "🔐 <b>Новая заявка на вступление</b>\n\n"
+                f"Пользователь: {label}\n"
+                f"ID: <code>{user_id}</code>"
             )
-        except TelegramError as exc:
-            logger.error("unban_chat_member для %s: %s", user_id, exc)
-            request["status"] = "pending"
+
+        if action == "reject":
+            join_processed.add(key)
+            if request is not None:
+                request["status"] = "rejected"
+            user_join_request.pop(user_id, None)
+            try:
+                await context.bot.send_message(
+                    chat_id=user_id,
+                    text="❌ К сожалению, ваша заявка на вступление отклонена.",
+                )
+            except TelegramError as exc:
+                logger.warning("Не вдалося повідомити користувача %s: %s", user_id, exc)
+            await _edit_admin_text(query, base_text + "\n\n❌ <b>Отклонено</b>")
+            return
+
+        # --- Одобрение заявки ---
+        if not CHAT_ID:
+            if request is not None:
+                request["status"] = "pending"
             await notify_admins(
                 context,
-                "⚠️ <b>Пользователь в чёрном списке!</b>\n\n"
-                f"Пользователь: {label}\n"
-                f"ID: <code>{user_id}</code>\n\n"
-                "Автоматически удалить его из ЧС не удалось "
-                f"(<code>{html.escape(str(exc))}</code>).\n"
-                "Удалите пользователя из чёрного списка вручную в настройках чата "
-                "и нажмите «Одобрить» ещё раз (кнопки в предыдущем сообщении).",
+                "❌ <b>CHAT_ID не настроен.</b> Добавьте переменную среды "
+                "<code>CHAT_ID</code> (или <code>CHANNEL_ID</code>) с числовым ID чата/канала.",
             )
             return
 
-    # 3. Створюємо одноразове посилання (лише для одного входу, 24 години).
-    try:
-        invite = await context.bot.create_chat_invite_link(
-            chat_id=CHAT_ID,
-            member_limit=1,
-            expire_date=datetime.now(timezone.utc) + timedelta(hours=INVITE_TTL_HOURS),
-            name=f"join-{user_id}"[:32],
-        )
-    except TelegramError as exc:
-        logger.error("create_chat_invite_link: %s", exc)
-        request["status"] = "pending"
-        await notify_admins(
-            context,
-            "❌ Не удалось создать приглашение для "
-            f"{label} (ID <code>{user_id}</code>):\n<code>{html.escape(str(exc))}</code>\n\n"
-            "Проверьте, что бот — администратор чата с правом «Приглашать пользователей», "
-            "и нажмите «Одобрить» ещё раз.",
-        )
-        return
+        # 1. Проверяем, находится ли пользователь в чёрном списке чата.
+        was_banned = False
+        try:
+            member = await context.bot.get_chat_member(chat_id=CHAT_ID, user_id=user_id)
+            was_banned = member.status == ChatMemberStatus.BANNED
+        except TelegramError as exc:
+            logger.warning("get_chat_member для %s: %s", user_id, exc)
 
-    # 4. Позначаємо заявку схваленою та надсилаємо посилання користувачу.
-    request["status"] = "approved"
-    user_join_request.pop(user_id, None)
+        # 2. Если в ЧС — пытаемся удалить из чёрного списка.
+        if was_banned:
+            try:
+                await context.bot.unban_chat_member(
+                    chat_id=CHAT_ID, user_id=user_id, only_if_banned=True
+                )
+            except TelegramError as exc:
+                logger.error("unban_chat_member для %s: %s", user_id, exc)
+                if request is not None:
+                    request["status"] = "pending"
+                await notify_admins(
+                    context,
+                    "⚠️ <b>Пользователь в чёрном списке!</b>\n\n"
+                    f"Пользователь: {label}\n"
+                    f"ID: <code>{user_id}</code>\n\n"
+                    "Автоматически удалить его из ЧС не удалось "
+                    f"(<code>{html.escape(str(exc))}</code>).\n"
+                    "Удалите пользователя из чёрного списка вручную в настройках чата "
+                    "и нажмите «Одобрить» ещё раз (кнопки в предыдущем сообщении).",
+                )
+                return
 
-    user_notified = True
-    try:
-        await context.bot.send_message(
-            chat_id=user_id,
-            text=(
-                "✅ Ваша заявка одобрена!\n\n"
-                "Вот ваша одноразовая ссылка для входа "
-                f"(действительна {INVITE_TTL_HOURS} ч, только для одного входа):\n"
-                f"{invite.invite_link}"
-            ),
-        )
-    except TelegramError as exc:
-        user_notified = False
-        logger.warning("Не вдалося надіслати запрошення користувачу %s: %s", user_id, exc)
-        await notify_admins(
-            context,
-            f"⚠️ Заявка {label} одобрена, но бот не смог написать пользователю "
-            "(возможно, он заблокировал бота).\n\n"
-            f"Одноразовая ссылка: {invite.invite_link}",
-        )
+        # 3. Создаём одноразовую ссылку (только для одного входа, 24 часа).
+        try:
+            invite = await context.bot.create_chat_invite_link(
+                chat_id=CHAT_ID,
+                member_limit=1,
+                expire_date=datetime.now(timezone.utc) + timedelta(hours=INVITE_TTL_HOURS),
+                name=f"join-{user_id}"[:32],
+            )
+        except TelegramError as exc:
+            logger.error("create_chat_invite_link: %s", exc)
+            if request is not None:
+                request["status"] = "pending"
+            await notify_admins(
+                context,
+                "❌ Не удалось создать приглашение для "
+                f"{label} (ID <code>{user_id}</code>):\n"
+                f"<code>{html.escape(str(exc))}</code>\n\n"
+                "Проверьте, что бот — администратор чата с правом «Приглашать пользователей», "
+                "и нажмите «Одобрить» ещё раз.",
+            )
+            return
 
-    status = "✅ <b>Одобрено</b>"
-    if was_banned:
-        status += " (пользователь удалён из чёрного списка)"
-    if not user_notified:
-        status += " — ссылка пользователю не доставлена"
-    await _edit_admin_text(query, base_text + "\n\n" + status)
+        # 4. Помечаем заявку одобренной и отправляем ссылку пользователю.
+        join_processed.add(key)
+        if request is not None:
+            request["status"] = "approved"
+        user_join_request.pop(user_id, None)
+
+        user_notified = True
+        try:
+            await context.bot.send_message(
+                chat_id=user_id,
+                text=(
+                    "✅ Ваша заявка одобрена!\n\n"
+                    "Вот ваша одноразовая ссылка для входа "
+                    f"(действительна {INVITE_TTL_HOURS} ч, только для одного входа):\n"
+                    f"{invite.invite_link}"
+                ),
+            )
+        except TelegramError as exc:
+            user_notified = False
+            logger.warning("Не вдалося надіслати запрошення користувачу %s: %s", user_id, exc)
+            await notify_admins(
+                context,
+                f"⚠️ Заявка {label} одобрена, но бот не смог написать пользователю "
+                "(возможно, он заблокировал бота).\n\n"
+                f"Одноразовая ссылка: {invite.invite_link}",
+            )
+
+        status = "✅ <b>Одобрено</b>"
+        if was_banned:
+            status += " (пользователь удалён из чёрного списка)"
+        if not user_notified:
+            status += " — ссылка пользователю не доставлена"
+        await _edit_admin_text(query, base_text + "\n\n" + status)
+    finally:
+        join_in_progress.discard(key)
 
 
 async def handle_media_action(
-    query, action: str, request_id: str, context: ContextTypes.DEFAULT_TYPE
+    query, action: str, payload: str, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    item = pending_media.get(request_id)
-    if not item or item.get("status") != "pending":
+    if action not in ("approve", "reject"):
+        await query.answer()
+        return
+
+    key = _callback_message_key(query)
+    if key in media_processed or key in media_in_progress:
         await query.answer("Материал уже обработан.", show_alert=True)
         return
 
-    if action == "reject":
-        item["status"] = "rejected"
-        remove_media_file(item.get("path"))
+    message = query.message
+    item = pending_media.get(key) or pending_media.get(payload)
+    user_id = _resolve_user_id(
+        payload, message, item.get("user_id") if item else None
+    )
+    if user_id is None:
+        await query.answer("Некорректные данные материала.", show_alert=True)
+        return
+
+    await query.answer()
+    media_in_progress.add(key)
+    try:
+        base_caption = item.get("admin_caption") if item else _message_html_caption(message)
+        if not base_caption:
+            base_caption = (
+                "📥 <b>Материал на модерацию</b>\n\n"
+                f"ID пользователя: <code>{user_id}</code>"
+            )
+
+        if action == "reject":
+            media_processed.add(key)
+            if item is not None:
+                item["status"] = "rejected"
+                remove_media_file(item.get("path"))
+            await _edit_admin_caption(
+                query, base_caption + "\n\n❌ <b>Отклонено</b>"
+            )
+            try:
+                await context.bot.send_message(
+                    chat_id=user_id,
+                    text="❌ К сожалению, ваш материал отклонён модератором.",
+                )
+            except TelegramError as exc:
+                logger.warning("Не вдалося повідомити користувача %s: %s", user_id, exc)
+            return
+
+        # --- Публикация материала ---
+        if not CHAT_ID:
+            await notify_admins(
+                context,
+                "❌ <b>CHAT_ID не настроен.</b> Добавьте переменную среды "
+                "<code>CHAT_ID</code> (или <code>CHANNEL_ID</code>) с числовым ID чата/канала.",
+            )
+            return
+
+        photo_sizes = getattr(message, "photo", None) if message is not None else None
+        video = getattr(message, "video", None) if message is not None else None
+        media_type = item.get("media_type") if item else None
+        if not media_type:
+            if photo_sizes:
+                media_type = "photo"
+            elif video is not None:
+                media_type = "video"
+
+        # Основний варіант — повторне завантаження локального файлу.
+        # Якщо процес перезапускався і файл зник — використовуємо file_id
+        # з повідомлення-прев'ю (це все одно нове анонімне повідомлення бота).
+        file_input: str | None = None
+        local_path = item.get("path") if item else None
+        if local_path and Path(local_path).is_file():
+            file_input = local_path
+        elif media_type == "photo" and photo_sizes:
+            file_input = photo_sizes[-1].file_id
+        elif media_type == "video" and video is not None:
+            file_input = video.file_id
+        elif photo_sizes:
+            media_type = "photo"
+            file_input = photo_sizes[-1].file_id
+        elif video is not None:
+            media_type = "video"
+            file_input = video.file_id
+
+        if not media_type or not file_input:
+            await notify_admins(
+                context,
+                "❌ Не удалось найти файл для публикации. "
+                "Попросите пользователя отправить материал ещё раз.",
+            )
+            return
+
+        if item is not None:
+            item["status"] = "processing"
+        try:
+            await send_media(
+                context.bot,
+                CHAT_ID,
+                media_type,
+                file_input,
+                caption=None,
+                reply_markup=None,
+            )
+        except TelegramError as exc:
+            logger.error("Не вдалося опублікувати медіа %s: %s", key, exc)
+            if item is not None:
+                item["status"] = "pending"
+            await notify_admins(
+                context,
+                "❌ Не удалось опубликовать материал в чате:\n"
+                f"<code>{html.escape(str(exc))}</code>\n\n"
+                "Проверьте, что бот является администратором чата с правом публикации, "
+                "и нажмите «Опубликовать» ещё раз.",
+            )
+            return
+
+        media_processed.add(key)
+        if item is not None:
+            item["status"] = "approved"
+            remove_media_file(item.get("path"))
         await _edit_admin_caption(
-            query, item["admin_caption"] + "\n\n❌ <b>Отклонено</b>"
+            query, base_caption + "\n\n✅ <b>Опубликовано анонимно</b>"
         )
         try:
             await context.bot.send_message(
-                chat_id=item["user_id"],
-                text="❌ К сожалению, ваш материал отклонён модератором.",
+                chat_id=user_id,
+                text="✅ Ваш материал опубликован в чате анонимно, от имени бота.",
             )
         except TelegramError as exc:
-            logger.warning("Не вдалося повідомити користувача %s: %s", item["user_id"], exc)
-        return
-
-    if action != "approve":
-        return
-
-    if not CHAT_ID:
-        await notify_admins(
-            context,
-            "❌ <b>CHAT_ID не настроен.</b> Добавьте переменную среды "
-            "<code>CHAT_ID</code> (или <code>CHANNEL_ID</code>) с числовым ID чата/канала.",
-        )
-        return
-
-    item["status"] = "processing"
-    try:
-        # Публікуємо як нове повідомлення бота: без forward, без підпису та даних автора.
-        await send_media(
-            context.bot,
-            CHAT_ID,
-            item["media_type"],
-            item["path"],
-            caption=None,
-            reply_markup=None,
-        )
-    except TelegramError as exc:
-        logger.error("Не вдалося опублікувати медіа %s: %s", request_id, exc)
-        item["status"] = "pending"
-        await notify_admins(
-            context,
-            "❌ Не удалось опубликовать материал в чате:\n"
-            f"<code>{html.escape(str(exc))}</code>\n\n"
-            "Проверьте, что бот является администратором чата с правом публикации, "
-            "и нажмите «Опубликовать» ещё раз.",
-        )
-        return
-
-    item["status"] = "approved"
-    remove_media_file(item.get("path"))
-    await _edit_admin_caption(
-        query, item["admin_caption"] + "\n\n✅ <b>Опубликовано анонимно</b>"
-    )
-    try:
-        await context.bot.send_message(
-            chat_id=item["user_id"],
-            text="✅ Ваш материал опубликован в чате анонимно, от имени бота.",
-        )
-    except TelegramError as exc:
-        logger.warning("Не вдалося повідомити користувача %s: %s", item["user_id"], exc)
+            logger.warning("Не вдалося повідомити користувача %s: %s", user_id, exc)
+    finally:
+        media_in_progress.discard(key)
 
 
 async def _edit_admin_text(query, text: str) -> None:
@@ -865,6 +1069,7 @@ async def _edit_admin_text(query, text: str) -> None:
         )
     except TelegramError as exc:
         logger.warning("Не вдалося оновити повідомлення адміністратора: %s", exc)
+        await _drop_keyboard(query)
 
 
 async def _edit_admin_caption(query, caption: str) -> None:
@@ -874,6 +1079,15 @@ async def _edit_admin_caption(query, caption: str) -> None:
         )
     except TelegramError as exc:
         logger.warning("Не вдалося оновити підпис медіа: %s", exc)
+        await _drop_keyboard(query)
+
+
+async def _drop_keyboard(query) -> None:
+    """Прибрати inline-кнопки, навіть якщо текст/підпис оновити не вдалося."""
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except TelegramError as exc:
+        logger.warning("Не вдалося прибрати кнопки: %s", exc)
 
 
 # ---------------------------------------------------------------------------
