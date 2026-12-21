@@ -76,18 +76,45 @@ ADMIN_IDS = HARDCODED_ADMIN_IDS | _parse_ids(
 BOT_TOKEN = (os.getenv("BOT_TOKEN") or os.getenv("TG_TOKEN") or "").strip()
 
 
-def _parse_chat_id() -> int | None:
-    raw = (os.getenv("CHAT_ID") or os.getenv("CHANNEL_ID") or "").strip()
-    if not raw:
+def parse_chat_ref(raw: str | None) -> int | str | None:
+    """Перетворити ID чату з env/налаштувань у придатне для Bot API значення.
+
+    Підтримуються:
+    - числовий ID: -1001234567890 (супергрупа/канал) або -123456789 (група);
+    - публічний юзернейм: @channel або channel (перетворюється на @channel).
+    """
+    if raw is None:
+        return None
+    value = str(raw).strip().strip('"').strip("'").strip()
+    if not value:
         return None
     try:
-        return int(raw)
+        return int(value)
     except ValueError:
-        logger.error("CHAT_ID/CHANNEL_ID має бути числом, отримано: %r", raw)
-        return None
+        pass
+    if value.startswith("@"):
+        return value
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,}", value):
+        return "@" + value
+    return None
 
 
-CHAT_ID = _parse_chat_id()
+def _env_chat_ref() -> int | str | None:
+    raw_chat = os.getenv("CHAT_ID", "").strip()
+    raw_channel = os.getenv("CHANNEL_ID", "").strip()
+    chat_ref = parse_chat_ref(raw_chat)
+    channel_ref = parse_chat_ref(raw_channel)
+    if raw_chat and chat_ref is None:
+        logger.error("CHAT_ID має бути числом або @username, отримано: %r", raw_chat)
+    if raw_channel and channel_ref is None:
+        logger.error("CHANNEL_ID має бути числом або @username, отримано: %r", raw_channel)
+    if chat_ref is not None and channel_ref is not None and chat_ref != channel_ref:
+        logger.warning(
+            "CHAT_ID (%r) і CHANNEL_ID (%r) відрізняються — використовується CHAT_ID",
+            chat_ref,
+            channel_ref,
+        )
+    return chat_ref if chat_ref is not None else channel_ref
 
 # Секрет для перевірки, що запит на /webhook справді від Telegram.
 WEBHOOK_SECRET = (
@@ -123,6 +150,7 @@ class State:
         self.welcome_message = (
             os.getenv("WELCOME_MESSAGE", "").strip() or DEFAULT_WELCOME
         )
+        self.chat_id: int | str | None = None
         self._load()
 
     def _load(self) -> None:
@@ -132,6 +160,11 @@ class State:
                 welcome = data.get("welcome_message")
                 if isinstance(welcome, str) and welcome.strip():
                     self.welcome_message = welcome
+                saved_chat = data.get("chat_id")
+                if isinstance(saved_chat, int) or (
+                    isinstance(saved_chat, str) and saved_chat.strip()
+                ):
+                    self.chat_id = saved_chat
         except (OSError, ValueError) as exc:
             logger.warning("Не вдалося прочитати %s: %s", self.path, exc)
 
@@ -141,7 +174,10 @@ class State:
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(
                 json.dumps(
-                    {"welcome_message": self.welcome_message},
+                    {
+                        "welcome_message": self.welcome_message,
+                        "chat_id": self.chat_id,
+                    },
                     ensure_ascii=False,
                     indent=2,
                 ),
@@ -155,8 +191,17 @@ class State:
         self.welcome_message = text
         self.save()
 
+    def set_chat_id(self, chat_id: int | str) -> None:
+        self.chat_id = chat_id
+        self.save()
+
 
 state = State(STATE_FILE)
+ENV_CHAT_ID = _env_chat_ref()
+# Пріоритет: чат, збережений через /settings; інакше — env CHAT_ID/CHANNEL_ID.
+CHAT_ID: int | str | None = (
+    state.chat_id if state.chat_id is not None else ENV_CHAT_ID
+)
 
 # Заявки на вступ: request_id -> {user_id, username, label, reply_text, admin_text, status}
 join_requests: dict[str, dict] = {}
@@ -166,6 +211,8 @@ user_join_request: dict[int, str] = {}
 awaiting_join_reply: set[int] = set()
 # Адміністратори, які зараз вводять новий текст вітального повідомлення
 awaiting_welcome: set[int] = set()
+# Адміністратори, які зараз вводять ID/юзернейм чату для публікацій
+awaiting_chat: set[int] = set()
 
 # Медіа на модерації: "chat_id:message_id" повідомлення-прев'ю -> дані матеріалу
 pending_media: dict[str, dict] = {}
@@ -276,6 +323,11 @@ def settings_keyboard() -> InlineKeyboardMarkup:
                     "♻️ Сбросить приветствие", callback_data="settings:reset_welcome"
                 ),
             ],
+            [
+                InlineKeyboardButton(
+                    "🎯 Чат для публикаций", callback_data="settings:chat_info"
+                )
+            ],
             [InlineKeyboardButton("📊 Статус", callback_data="settings:status")],
         ]
     )
@@ -284,14 +336,80 @@ def settings_keyboard() -> InlineKeyboardMarkup:
 def settings_text() -> str:
     return (
         "⚙️ <b>Настройки бота</b>\n\n"
-        "Выберите действие кнопкой ниже или используйте команду "
-        "<code>/setwelcome текст</code>."
+        "Выберите действие кнопкой ниже.\n"
+        "Команды: <code>/setwelcome текст</code>, <code>/setchat ID_или_@username</code>."
     )
 
 
 # ---------------------------------------------------------------------------
 # Команди
 # ---------------------------------------------------------------------------
+
+
+def format_chat(chat) -> str:
+    title = html.escape(str(getattr(chat, "title", None) or getattr(chat, "full_name", None) or "без названия"))
+    result = f"<b>{title}</b> (ID: <code>{getattr(chat, 'id', '?')}</code>)"
+    username = getattr(chat, "username", None)
+    if username:
+        result += f", @{html.escape(str(username))}"
+    return result
+
+
+async def _apply_chat_setting(message, context: ContextTypes.DEFAULT_TYPE, raw: str, user_id: int) -> bool:
+    """Проверить и сохранить чат для публикаций (числовой ID или @username)."""
+    global CHAT_ID
+    ref = parse_chat_ref(raw)
+    if ref is None:
+        await message.reply_text(
+            "❌ Некорректный формат. Отправьте числовой ID (например, "
+            "<code>-1001234567890</code>) или @username канала/чата.\n"
+            "Чтобы отменить — /cancel.",
+            parse_mode=ParseMode.HTML,
+        )
+        return False
+    try:
+        chat = await context.bot.get_chat(ref)
+    except TelegramError as exc:
+        await message.reply_text(
+            "❌ Не удалось найти чат "
+            f"<code>{html.escape(str(raw))}</code>:\n<code>{html.escape(str(exc))}</code>\n\n"
+            "Проверьте ID/юзернейм и убедитесь, что бот добавлен в этот чат.\n"
+            "Попробуйте ещё раз или /cancel.",
+            parse_mode=ParseMode.HTML,
+        )
+        return False
+
+    state.set_chat_id(chat.id)
+    CHAT_ID = chat.id
+    awaiting_chat.discard(user_id)
+    await message.reply_text(
+        f"✅ Чат для публикаций сохранён:\n{format_chat(chat)}",
+        parse_mode=ParseMode.HTML,
+    )
+    logger.info("Чат для публикаций изменён на %s (%s)", chat.id, getattr(chat, "title", None))
+    return True
+
+
+async def cmd_setchat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not user or message.chat.type != "private":
+        return
+    if not is_admin(user.id):
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        awaiting_chat.add(user.id)
+        awaiting_welcome.discard(user.id)
+        await message.reply_text(
+            "✏️ Отправьте ID чата для публикаций (например, <code>-1001234567890</code>) "
+            "или @username канала/чата.\n"
+            "Бот должен быть администратором этого чата.\n\n"
+            "Чтобы отменить — /cancel.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    await _apply_chat_setting(message, context, parts[1].strip(), user.id)
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -376,6 +494,7 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not message or not user:
         return
     awaiting_welcome.discard(user.id)
+    awaiting_chat.discard(user.id)
     awaiting_join_reply.discard(user.id)
     await message.reply_text("Отменено.")
 
@@ -391,8 +510,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not message or not user or not message.text or message.chat.type != "private":
         return
 
-    # --- Адміністратор вводить новий текст вітального повідомлення ---
+    # --- Адміністратор вводить новий текст вітального повідомлення / ID чату ---
     if is_admin(user.id):
+        if user.id in awaiting_chat:
+            await _apply_chat_setting(message, context, message.text.strip(), user.id)
+            return
         if user.id in awaiting_welcome:
             new_text = message.text.strip()
             awaiting_welcome.discard(user.id)
@@ -653,14 +775,70 @@ async def handle_settings_action(query, action: str, context) -> None:
         await query.message.reply_text("♻️ Приветственное сообщение сброшено на стандартное.")
         return
 
+    if action == "chat_info":
+        lines = ["🎯 <b>Чат для публикаций</b>", ""]
+        if CHAT_ID is None:
+            lines.append("Текущее значение: <b>не задано</b>")
+        else:
+            lines.append(f"Текущее значение: <code>{html.escape(str(CHAT_ID))}</code>")
+            try:
+                chat = await context.bot.get_chat(CHAT_ID)
+                lines.append(f"Доступ: ✅ {format_chat(chat)}")
+            except TelegramError as exc:
+                lines.append(
+                    "Доступ: ❌ <code>" + html.escape(str(exc)) + "</code>"
+                )
+        lines += [
+            "",
+            "Нажмите «Изменить чат», чтобы указать числовой ID или @username.",
+            "Бот должен быть администратором этого чата с правом публикации.",
+        ]
+        await query.message.reply_text(
+            "\n".join(lines),
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "✏️ Изменить чат", callback_data="settings:edit_chat"
+                        )
+                    ]
+                ]
+            ),
+        )
+        return
+
+    if action == "edit_chat":
+        awaiting_chat.add(admin_id)
+        awaiting_welcome.discard(admin_id)
+        await query.message.reply_text(
+            "✏️ Отправьте ID чата для публикаций (например, <code>-1001234567890</code>) "
+            "или @username канала/чата.\n"
+            "Бот должен быть администратором этого чата.\n\n"
+            "Чтобы отменить — /cancel.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
     if action == "status":
         pending_joins = sum(1 for r in join_requests.values() if r["status"] == "pending")
         pending_media_count = sum(
             1 for m in pending_media.values() if m["status"] == "pending"
         )
+        if CHAT_ID is None:
+            chat_line = "❌ не настроен (CHAT_ID)"
+        else:
+            try:
+                chat = await context.bot.get_chat(CHAT_ID)
+                chat_line = f"✅ {format_chat(chat)}"
+            except TelegramError as exc:
+                chat_line = (
+                    f"❌ <code>{html.escape(str(CHAT_ID))}</code> — "
+                    f"<code>{html.escape(str(exc))}</code>"
+                )
         await query.message.reply_text(
             "📊 <b>Статус бота</b>\n\n"
-            f"Чат для публикаций: {'✅ настроен' if CHAT_ID else '❌ не настроен (CHAT_ID)'}\n"
+            f"Чат для публикаций: {chat_line}\n"
             f"Заявок на вступление в очереди: {pending_joins}\n"
             f"Материалов на модерации: {pending_media_count}\n"
             f"Администраторов: {len(ADMIN_IDS)}",
@@ -1143,6 +1321,7 @@ async def setup_bot_profile(application: Application) -> None:
         BotCommand("start", "Панель администратора"),
         BotCommand("settings", "Настройки бота"),
         BotCommand("setwelcome", "Изменить приветственное сообщение"),
+        BotCommand("setchat", "Установить чат для публикаций"),
         BotCommand("cancel", "Отменить ввод"),
     ]
     for admin_id in sorted(ADMIN_IDS):
@@ -1152,6 +1331,42 @@ async def setup_bot_profile(application: Application) -> None:
             )
         except TelegramError as exc:
             logger.warning("Не вдалося встановити команди для %s: %s", admin_id, exc)
+
+    await _diagnose_chat_target(bot)
+
+
+async def _diagnose_chat_target(bot) -> None:
+    """При старте проверяем, что бот действительно видит чат для публикаций."""
+    if CHAT_ID is None:
+        text = (
+            "⚠️ <b>Чат для публикаций не настроен.</b>\n\n"
+            "Откройте /settings → «🎯 Чат для публикаций» → «✏️ Изменить чат» "
+            "и укажите ID чата (например, <code>-1001234567890</code>) или @username."
+        )
+    else:
+        try:
+            chat = await bot.get_chat(CHAT_ID)
+            logger.info(
+                "Чат для публикаций доступен: %s (ID %s)",
+                getattr(chat, "title", None),
+                chat.id,
+            )
+            return
+        except TelegramError as exc:
+            logger.error("Чат для публикаций %r недоступен: %s", CHAT_ID, exc)
+            text = (
+                "⚠️ <b>Чат для публикаций недоступен.</b>\n\n"
+                f"Текущее значение: <code>{html.escape(str(CHAT_ID))}</code>\n"
+                f"Ошибка Telegram: <code>{html.escape(str(exc))}</code>\n\n"
+                "Откройте /settings → «🎯 Чат для публикаций» → «✏️ Изменить чат» "
+                "и укажите правильный ID или @username.\n"
+                "Проверьте, что бот добавлен в этот чат и является администратором."
+            )
+    for admin_id in sorted(ADMIN_IDS):
+        try:
+            await bot.send_message(chat_id=admin_id, text=text, parse_mode=ParseMode.HTML)
+        except TelegramError as exc:
+            logger.warning("Не вдалося попередити адміністратора %s: %s", admin_id, exc)
 
 
 async def webhook_handler(request: web.Request) -> web.Response:
@@ -1234,6 +1449,7 @@ def main() -> None:
     application.add_handler(CommandHandler("start", cmd_start))
     application.add_handler(CommandHandler("settings", cmd_settings))
     application.add_handler(CommandHandler("setwelcome", cmd_setwelcome))
+    application.add_handler(CommandHandler("setchat", cmd_setchat))
     application.add_handler(CommandHandler("cancel", cmd_cancel))
     application.add_handler(
         MessageHandler(filters.PHOTO | filters.VIDEO, handle_media)
