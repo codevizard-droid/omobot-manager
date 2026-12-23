@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import html
 import json
@@ -15,8 +16,9 @@ import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote
 
-from aiohttp import web
+from aiohttp import ClientSession, ClientTimeout, web
 from dotenv import load_dotenv
 from telegram import (
     BotCommand,
@@ -143,7 +145,7 @@ DEFAULT_WELCOME = (
 
 
 class State:
-    """Налаштування бота, що зберігаються у JSON-файлі."""
+    """Налаштування, заявки та медіа. Локальний JSON + зовнішнє сховище Upstash Redis (REST)."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -151,41 +153,189 @@ class State:
             os.getenv("WELCOME_MESSAGE", "").strip() or DEFAULT_WELCOME
         )
         self.chat_id: int | str | None = None
+        # Заявки на вступ: request_id -> {user_id, username, label, reply_text, admin_text, status}
+        self.join_requests: dict[str, dict] = {}
+        # Медіа на модерації: "chat_id:message_id" -> {user_id, label, media_type, path, admin_caption, status}
+        self.pending_media: dict[str, dict] = {}
+
+        # Upstash Redis REST (безкоштовний тариф, без картки)
+        self.upstash_url = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
+        self.upstash_token = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
+        self.upstash_key = (
+            os.getenv("UPSTASH_REDIS_KEY", "").strip() or "anon_bot_state"
+        )
+        self.remote_enabled = bool(self.upstash_url and self.upstash_token)
+        self._remote_lock: asyncio.Lock | None = None
+        self._save_tasks: set[asyncio.Task] = set()
+
         self._load()
+
+    # ----- серіалізація -----
+
+    def _snapshot(self) -> dict:
+        return {
+            "welcome_message": self.welcome_message,
+            "chat_id": self.chat_id,
+            "join_requests": self.join_requests,
+            "pending_media": self.pending_media,
+        }
+
+    def _apply_data(self, data: dict) -> None:
+        if not isinstance(data, dict):
+            return
+        self.welcome_message = (
+            os.getenv("WELCOME_MESSAGE", "").strip() or DEFAULT_WELCOME
+        )
+        welcome = data.get("welcome_message")
+        if isinstance(welcome, str) and welcome.strip():
+            self.welcome_message = welcome
+
+        self.chat_id = None
+        saved_chat = data.get("chat_id")
+        if isinstance(saved_chat, int) or (
+            isinstance(saved_chat, str) and saved_chat.strip()
+        ):
+            self.chat_id = saved_chat
+
+        self.join_requests.clear()
+        saved_joins = data.get("join_requests")
+        if isinstance(saved_joins, dict):
+            for rid, request in saved_joins.items():
+                if isinstance(rid, str) and isinstance(request, dict):
+                    if isinstance(request.get("user_id"), int):
+                        if request.get("status") == "processing":
+                            request["status"] = "pending"
+                        self.join_requests[rid] = request
+
+        self.pending_media.clear()
+        saved_media = data.get("pending_media")
+        if isinstance(saved_media, dict):
+            for key, item in saved_media.items():
+                if isinstance(key, str) and isinstance(item, dict):
+                    if isinstance(item.get("user_id"), int):
+                        if item.get("status") == "processing":
+                            item["status"] = "pending"
+                        self.pending_media[key] = item
 
     def _load(self) -> None:
         try:
             if self.path.exists():
                 data = json.loads(self.path.read_text(encoding="utf-8"))
-                welcome = data.get("welcome_message")
-                if isinstance(welcome, str) and welcome.strip():
-                    self.welcome_message = welcome
-                saved_chat = data.get("chat_id")
-                if isinstance(saved_chat, int) or (
-                    isinstance(saved_chat, str) and saved_chat.strip()
-                ):
-                    self.chat_id = saved_chat
+                self._apply_data(data)
         except (OSError, ValueError) as exc:
             logger.warning("Не вдалося прочитати %s: %s", self.path, exc)
 
-    def save(self) -> None:
+    def _write_local(self) -> None:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(
-                json.dumps(
-                    {
-                        "welcome_message": self.welcome_message,
-                        "chat_id": self.chat_id,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
+                json.dumps(self._snapshot(), ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
             tmp.replace(self.path)
-        except OSError as exc:
+        except (OSError, ValueError, TypeError) as exc:
             logger.error("Не вдалося зберегти %s: %s", self.path, exc)
+
+    # ----- зовнішнє сховище (Upstash Redis REST) -----
+
+    def _remote_headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.upstash_token}",
+            "Content-Type": "text/plain; charset=utf-8",
+        }
+
+    async def save_remote(self) -> bool:
+        """Зберегти поточний стан у Upstash Redis (ключ UPSTASH_REDIS_KEY)."""
+        if not self.remote_enabled:
+            return False
+        if self._remote_lock is None:
+            self._remote_lock = asyncio.Lock()
+        async with self._remote_lock:
+            payload = json.dumps(self._snapshot(), ensure_ascii=False)
+            url = f"{self.upstash_url}/set/{quote(self.upstash_key, safe='')}"
+            try:
+                async with ClientSession(timeout=ClientTimeout(total=8)) as session:
+                    async with session.post(
+                        url, data=payload.encode("utf-8"), headers=self._remote_headers()
+                    ) as resp:
+                        body = await resp.json(content_type=None)
+                        if resp.status != 200 or (
+                            isinstance(body, dict) and body.get("error")
+                        ):
+                            logger.error(
+                                "Upstash: не вдалося зберегти стан (%s): %s",
+                                resp.status,
+                                body,
+                            )
+                            return False
+                return True
+            except Exception as exc:  # noqa: BLE001
+                logger.error("Upstash: помилка збереження стану: %s", exc)
+                return False
+
+    async def load_remote(self) -> bool:
+        """Завантажити стан із Upstash Redis при старті.
+
+        Повертає True, якщо віддалений стан знайдено і застосовано.
+        Якщо ключа ще немає — поточний стан одразу зберігається у Redis.
+        """
+        if not self.remote_enabled:
+            logger.info("Upstash не налаштований — використовується локальний state.json")
+            return False
+        url = f"{self.upstash_url}/get/{quote(self.upstash_key, safe='')}"
+        try:
+            async with ClientSession(timeout=ClientTimeout(total=8)) as session:
+                async with session.get(url, headers=self._remote_headers()) as resp:
+                    body = await resp.json(content_type=None)
+                    if resp.status != 200 or (
+                        isinstance(body, dict) and body.get("error")
+                    ):
+                        logger.error(
+                            "Upstash: не вдалося завантажити стан (%s): %s",
+                            resp.status,
+                            body,
+                        )
+                        return False
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Upstash: помилка завантаження стану: %s", exc)
+            return False
+
+        result = body.get("result") if isinstance(body, dict) else None
+        if not result:
+            logger.info("Upstash: ключ %s порожній — зберігаємо поточний стан", self.upstash_key)
+            await self.save_remote()
+            return False
+
+        try:
+            data = json.loads(result) if isinstance(result, str) else result
+            self._apply_data(data)
+            rebuild_active_join_index()
+            self._write_local()
+            logger.info("Стан завантажено з Upstash Redis (ключ %s)", self.upstash_key)
+            return True
+        except (ValueError, TypeError) as exc:
+            logger.error("Upstash: некоректний JSON стану: %s", exc)
+            return False
+
+    async def flush_remote(self) -> None:
+        """Дочекатися завершення фонових збережень (викликається при зупинці)."""
+        if self._save_tasks:
+            await asyncio.gather(*list(self._save_tasks), return_exceptions=True)
+
+    # ----- публічні методи зміни стану -----
+
+    def save(self) -> None:
+        self._write_local()
+        if not self.remote_enabled:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self.save_remote())
+        self._save_tasks.add(task)
+        task.add_done_callback(self._save_tasks.discard)
 
     def set_welcome(self, text: str) -> None:
         self.welcome_message = text
@@ -195,7 +345,6 @@ class State:
         self.chat_id = chat_id
         self.save()
 
-
 state = State(STATE_FILE)
 ENV_CHAT_ID = _env_chat_ref()
 # Пріоритет: чат, збережений через /settings; інакше — env CHAT_ID/CHANNEL_ID.
@@ -203,19 +352,30 @@ CHAT_ID: int | str | None = (
     state.chat_id if state.chat_id is not None else ENV_CHAT_ID
 )
 
-# Заявки на вступ: request_id -> {user_id, username, label, reply_text, admin_text, status}
-join_requests: dict[str, dict] = {}
-# user_id -> активний request_id
+# Заявки та медіа зберігаються у state.json і відновлюються після перезапуску.
+join_requests: dict[str, dict] = state.join_requests
+pending_media: dict[str, dict] = state.pending_media
+# user_id -> активний request_id (відновлюємо зі збережених заявок)
 user_join_request: dict[int, str] = {}
+
+
+def rebuild_active_join_index() -> None:
+    user_join_request.clear()
+    for rid, request in join_requests.items():
+        if request.get("status") in ("pending", "processing"):
+            try:
+                user_join_request[int(request["user_id"])] = rid
+            except (KeyError, TypeError, ValueError):
+                continue
+
+
+rebuild_active_join_index()
 # Користувачі, які натиснули /start і ще не відповіли на вітальне повідомлення
 awaiting_join_reply: set[int] = set()
 # Адміністратори, які зараз вводять новий текст вітального повідомлення
 awaiting_welcome: set[int] = set()
 # Адміністратори, які зараз вводять ID/юзернейм чату для публікацій
 awaiting_chat: set[int] = set()
-
-# Медіа на модерації: "chat_id:message_id" повідомлення-прев'ю -> дані матеріалу
-pending_media: dict[str, dict] = {}
 
 # Захист від повторного/паралельного натискання кнопок
 join_processed: set[str] = set()
@@ -324,9 +484,10 @@ def settings_keyboard() -> InlineKeyboardMarkup:
                 ),
             ],
             [
+                InlineKeyboardButton("📋 Текущие заявки", callback_data="settings:pending"),
                 InlineKeyboardButton(
                     "🎯 Чат для публикаций", callback_data="settings:chat_info"
-                )
+                ),
             ],
             [InlineKeyboardButton("📊 Статус", callback_data="settings:status")],
         ]
@@ -560,6 +721,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             "status": "pending",
         }
         user_join_request[user.id] = request_id
+        state.save()
 
         await message.reply_text(
             "✅ Ваша заявка отправлена на рассмотрение. "
@@ -684,6 +846,8 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             sent += 1
         except TelegramError as exc:
             logger.warning("Не вдалося надіслати медіа адміністратору %s: %s", admin_id, exc)
+
+    state.save()
 
     if sent == 0:
         remove_media_file(str(path))
@@ -818,6 +982,36 @@ async def handle_settings_action(query, action: str, context) -> None:
             "Чтобы отменить — /cancel.",
             parse_mode=ParseMode.HTML,
         )
+        return
+
+    if action == "pending":
+        pending = [r for r in join_requests.values() if r.get("status") == "pending"]
+        lines = ["📋 <b>Текущие заявки на вступление</b>", ""]
+        if not pending:
+            lines.append("Заявок на вступление нет.")
+        else:
+            lines.append(f"Всего заявок: <b>{len(pending)}</b>\n")
+            for index, request in enumerate(pending[:30], start=1):
+                label = request.get("label") or f"ID <code>{request.get('user_id', '?')}</code>"
+                reply_text = (request.get("reply_text") or "").strip().replace("\n", " ")
+                if len(reply_text) > 150:
+                    reply_text = reply_text[:150] + "…"
+                lines.append(
+                    f"{index}. {label} — ID <code>{request.get('user_id', '?')}</code>\n"
+                    f"   Ответ: <i>{html.escape(reply_text)}</i>"
+                )
+            if len(pending) > 30:
+                lines.append(f"\n…и ещё {len(pending) - 30} заявок.")
+        pending_media_count = sum(
+            1 for m in pending_media.values() if m.get("status") == "pending"
+        )
+        lines += [
+            "",
+            f"Материалов на модерации: <b>{pending_media_count}</b>",
+            "Решение по заявке принимается кнопками «Одобрить / Отклонить» "
+            "в сообщении с заявкой.",
+        ]
+        await query.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
         return
 
     if action == "status":
@@ -1104,6 +1298,7 @@ async def handle_join_action(
         await _edit_admin_text(query, base_text + "\n\n" + status)
     finally:
         join_in_progress.discard(key)
+        state.save()
 
 
 async def handle_media_action(
@@ -1238,6 +1433,7 @@ async def handle_media_action(
             logger.warning("Не вдалося повідомити користувача %s: %s", user_id, exc)
     finally:
         media_in_progress.discard(key)
+        state.save()
 
 
 async def _edit_admin_text(query, text: str) -> None:
@@ -1393,7 +1589,14 @@ async def health_handler(_: web.Request) -> web.Response:
 
 
 async def on_startup(app: web.Application) -> None:
+    global CHAT_ID
     application: Application = app["ptb_app"]
+
+    # Сначала подтягиваем актуальное состояние из внешней БД (Upstash Redis),
+    # чтобы переживать деплой/перезапуск Render.
+    await state.load_remote()
+    CHAT_ID = state.chat_id if state.chat_id is not None else ENV_CHAT_ID
+
     await application.initialize()
     await application.start()
 
@@ -1419,6 +1622,10 @@ async def on_startup(app: web.Application) -> None:
 
 async def on_cleanup(app: web.Application) -> None:
     application: Application = app["ptb_app"]
+    try:
+        await state.flush_remote()
+    except Exception:
+        logger.exception("Не вдалося дочекатися збереження стану")
     try:
         await application.stop()
         await application.shutdown()
