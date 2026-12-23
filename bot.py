@@ -352,6 +352,35 @@ CHAT_ID: int | str | None = (
     state.chat_id if state.chat_id is not None else ENV_CHAT_ID
 )
 
+
+def _parse_topic_id(*names: str) -> int | None:
+    for name in names:
+        raw = os.getenv(name, "").strip().strip('"').strip("'").strip()
+        if not raw:
+            continue
+        try:
+            return int(raw)
+        except ValueError:
+            logger.error("%s має бути числом (ID теми форуму), отримано: %r", name, raw)
+    return None
+
+
+# ID тем (thread) одного форуму/супергрупи, куди публікуються пропозиції.
+TOPIC_ID_MEDIA = _parse_topic_id("TOPIC_ID_MEDIA", "MEDIA_TOPIC_ID")
+TOPIC_ID_STORIES = _parse_topic_id("TOPIC_ID_STORIES", "STORIES_TOPIC_ID")
+
+CATEGORY_LABELS = {"media": "Медиа", "story": "Истории"}
+FORMAT_LABELS = {"anon": "Анонимно", "signed": "С подписью"}
+CONTENT_TYPE_LABELS = {
+    "photo": "Фото",
+    "video": "Видео",
+    "video_note": "Кружок",
+    "text": "История (текст)",
+}
+SIGNATURE_PREFIX = "Автор: "
+MAX_SIGNATURE_LENGTH = 64
+MAX_STORY_PARTS = 10
+
 # Заявки та медіа зберігаються у state.json і відновлюються після перезапуску.
 join_requests: dict[str, dict] = state.join_requests
 pending_media: dict[str, dict] = state.pending_media
@@ -376,6 +405,8 @@ awaiting_join_reply: set[int] = set()
 awaiting_welcome: set[int] = set()
 # Адміністратори, які зараз вводять ID/юзернейм чату для публікацій
 awaiting_chat: set[int] = set()
+# Чернетки пропозицій користувачів: user_id -> {category, format, stage, ...}
+user_drafts: dict[int, dict] = {}
 
 # Захист від повторного/паралельного натискання кнопок
 join_processed: set[str] = set()
@@ -451,19 +482,146 @@ def remove_media_file(path_str: str | None) -> None:
 
 async def send_media(
     bot,
-    chat_id: int,
+    chat_id: int | str,
     media_type: str,
     path: str,
     caption: str | None = None,
     reply_markup: InlineKeyboardMarkup | None = None,
+    message_thread_id: int | None = None,
+    reply_to_message_id: int | None = None,
 ):
-    """Надіслати фото/відео як НОВЕ повідомлення (без forward і даних відправника)."""
-    kwargs = {"chat_id": chat_id, "reply_markup": reply_markup}
-    if caption:
-        kwargs.update(caption=caption, parse_mode=ParseMode.HTML)
+    """Надіслати фото/відео/кружок як НОВЕ повідомлення (без forward і даних відправника)."""
+    kwargs: dict = {"chat_id": chat_id, "reply_markup": reply_markup}
+    if message_thread_id is not None:
+        kwargs["message_thread_id"] = message_thread_id
+    if reply_to_message_id is not None:
+        kwargs["reply_to_message_id"] = reply_to_message_id
+        kwargs["allow_sending_without_reply"] = True
     if media_type == "photo":
+        if caption:
+            kwargs.update(caption=caption, parse_mode=ParseMode.HTML)
         return await bot.send_photo(photo=path, **kwargs)
-    return await bot.send_video(video=path, **kwargs)
+    if media_type == "video":
+        if caption:
+            kwargs.update(caption=caption, parse_mode=ParseMode.HTML)
+        return await bot.send_video(video=path, **kwargs)
+    if media_type == "video_note":
+        return await bot.send_video_note(video_note=path, **kwargs)
+    raise ValueError(f"Неподдерживаемый тип медиа: {media_type}")
+
+
+
+def split_text(text: str, limit: int = 4096) -> list[str]:
+    """Розбити текст на частини не довші за limit (ліміт Telegram — 4096)."""
+    chunks: list[str] = []
+    remaining = text
+    while len(remaining) > limit:
+        cut = remaining.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = remaining.rfind(" ", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        chunk = remaining[:cut].rstrip()
+        if chunk:
+            chunks.append(chunk)
+        remaining = remaining[cut:].lstrip("\n ")
+    if remaining or not chunks:
+        chunks.append(remaining)
+    return chunks
+
+
+def signature_line(signature: str | None) -> str | None:
+    if not signature:
+        return None
+    return f"{SIGNATURE_PREFIX}{signature}"
+
+
+def proposal_type_label(item: dict) -> str:
+    content_type = item.get("content_type") or item.get("media_type") or "text"
+    return CONTENT_TYPE_LABELS.get(content_type, str(content_type))
+
+
+def proposal_admin_text(item: dict, status_suffix: str = "") -> str:
+    category = item.get("category", "media")
+    category_label = CATEGORY_LABELS.get(category, category)
+    fmt = item.get("format", "anon")
+    fmt_label = FORMAT_LABELS.get(fmt, fmt)
+    if fmt == "signed" and item.get("signature"):
+        fmt_line = (
+            f"{fmt_label}: <i>{html.escape(str(item['signature']))}</i>"
+        )
+    else:
+        fmt_line = fmt_label
+    text = (
+        "📥 <b>Новое предложение</b>\n\n"
+        f"Категория: <b>{category_label}</b>\n"
+        f"Формат: {fmt_line}\n"
+        f"Тип: <b>{proposal_type_label(item)}</b>\n"
+        f"От: {item.get('label', '—')}\n"
+        f"ID: <code>{item.get('user_id', '?')}</code>"
+    )
+    if status_suffix:
+        text += "\n\n" + status_suffix
+    return text
+
+
+def proposal_admin_keyboard(item: dict) -> InlineKeyboardMarkup:
+    user_id = item.get("user_id", 0)
+    category = item.get("category", "media")
+    category_label = CATEGORY_LABELS.get(category, category)
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "✅ Опубликовать", callback_data=f"media:approve:{user_id}"
+                ),
+                InlineKeyboardButton(
+                    "❌ Отклонить", callback_data=f"media:reject:{user_id}"
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    f"🔄 Категория: {category_label}",
+                    callback_data=f"media:category:{user_id}",
+                )
+            ],
+        ]
+    )
+
+
+async def is_chat_member(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> bool:
+    """Чи є користувач учасником основного чату (для доступу до пропозицій)."""
+    if CHAT_ID is None:
+        return False
+    try:
+        member = await context.bot.get_chat_member(chat_id=CHAT_ID, user_id=user_id)
+    except TelegramError as exc:
+        logger.warning("get_chat_member для %s: %s", user_id, exc)
+        return False
+    status = member.status
+    if status in (
+        ChatMemberStatus.MEMBER,
+        ChatMemberStatus.ADMINISTRATOR,
+        ChatMemberStatus.OWNER,
+    ):
+        return True
+    if status == ChatMemberStatus.RESTRICTED:
+        return bool(getattr(member, "is_member", False))
+    return False
+
+
+def target_topic_id(category: str) -> int | None:
+    return TOPIC_ID_MEDIA if category == "media" else TOPIC_ID_STORIES
+
+
+def missing_topic_message(category: str) -> str:
+    env_name = "TOPIC_ID_MEDIA" if category == "media" else "TOPIC_ID_STORIES"
+    category_label = CATEGORY_LABELS.get(category, category)
+    return (
+        f"❌ <b>Не настроена тема для категории «{category_label}».</b>\n\n"
+        f"Добавьте переменную среды <code>{env_name}</code> с ID темы (thread) "
+        "форума и перезапустите бота."
+    )
 
 
 def settings_keyboard() -> InlineKeyboardMarkup:
@@ -595,16 +753,31 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
 
-    active_id = user_join_request.get(user.id)
-    active = join_requests.get(active_id) if active_id else None
-    if active and active.get("status") == "pending":
-        await message.reply_text(
-            "⏳ Ваша заявка уже на рассмотрении. Пожалуйста, ожидайте решения."
+    member = await is_chat_member(context, user.id)
+    text = "👋 Выберите действие:"
+    if member:
+        text += (
+            "\n\n📤 «Предложить материал» — фото, видео, кружок или текстовая история."
         )
-        return
+    else:
+        text += "\n\nℹ️ Предлагать материалы могут только участники чата."
+    await message.reply_text(text, reply_markup=main_menu_keyboard(member))
 
-    awaiting_join_reply.add(user.id)
-    await send_welcome_text(context.bot, message.chat_id, state.welcome_message)
+
+def main_menu_keyboard(member: bool) -> InlineKeyboardMarkup:
+    rows = []
+    if member:
+        rows.append(
+            [InlineKeyboardButton("📤 Предложить материал", callback_data="prop:start")]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                "📝 Подать заявку на вступление", callback_data="menu:join"
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
 
 
 async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -657,12 +830,27 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     awaiting_welcome.discard(user.id)
     awaiting_chat.discard(user.id)
     awaiting_join_reply.discard(user.id)
+    user_drafts.pop(user.id, None)
     await message.reply_text("Отменено.")
 
 
 # ---------------------------------------------------------------------------
 # Текстові повідомлення
 # ---------------------------------------------------------------------------
+
+
+async def _ask_signature(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=(
+            "✍️ Отправьте подпись одним сообщением: имя, @username или несколько слов "
+            f"(до {MAX_SIGNATURE_LENGTH} символов).\n"
+            "Чтобы отменить — /cancel."
+        ),
+        reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("❌ Отмена", callback_data="prop:cancel")]]
+        ),
+    )
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -690,9 +878,59 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 return
             state.set_welcome(new_text)
             await message.reply_text("✅ Приветственное сообщение обновлено.")
+            await message.reply_text("Предварительный просмотр:\n\n" + new_text)
+        return
+
+    # --- Чернетка пропозиції (історія або підпис) ---
+    draft = user_drafts.get(user.id)
+    if draft is not None:
+        stage = draft.get("stage")
+        if stage in ("content", "text_parts"):
+            text = message.text
+            if not text.strip():
+                return
+            parts = draft.setdefault("text_parts", [])
+            if len(parts) >= MAX_STORY_PARTS:
+                await message.reply_text(
+                    f"❌ Достигнут лимит частей ({MAX_STORY_PARTS}). "
+                    "Нажмите «Готово» или /cancel."
+                )
+                return
+            parts.append(text)
+            draft["content_type"] = "text"
+            draft["stage"] = "text_parts"
+            total_chars = sum(len(p) for p in parts)
             await message.reply_text(
-                "Предварительный просмотр:\n\n" + new_text
+                f"📝 Часть {len(parts)} принята (всего символов: {total_chars}).\n"
+                "Отправьте следующую часть или нажмите «Готово».",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [InlineKeyboardButton("✅ Готово", callback_data="prop:done")],
+                        [InlineKeyboardButton("❌ Отмена", callback_data="prop:cancel")],
+                    ]
+                ),
             )
+            return
+
+        if stage == "signature":
+            signature = " ".join(message.text.split())
+            if not signature:
+                await message.reply_text("❌ Подпись не может быть пустой. Попробуйте ещё раз.")
+                return
+            if len(signature) > MAX_SIGNATURE_LENGTH:
+                await message.reply_text(
+                    f"❌ Подпись слишком длинная ({len(signature)} символов). "
+                    f"Максимум — {MAX_SIGNATURE_LENGTH}. Попробуйте ещё раз или /cancel."
+                )
+                return
+            draft["signature"] = signature
+            user_drafts.pop(user.id, None)
+            await _finalize_proposal(context, user, draft)
+            return
+
+        await message.reply_text(
+            "Пожалуйста, выберите вариант кнопками в сообщении выше или нажмите /cancel."
+        )
         return
 
     # --- Відповідь користувача на вітальне повідомлення (заявка на вступ) ---
@@ -747,17 +985,104 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     # --- Будь-який інший текст від користувача ---
     await message.reply_text(
-        "Чтобы подать заявку на вступление, нажмите /start.\n"
-        "Чтобы предложить фото или видео для публикации — просто отправьте их сюда."
+        "Чтобы подать заявку на вступление или предложить материал, нажмите /start."
     )
 
 
 # ---------------------------------------------------------------------------
-# Медіа (фото / відео)
+# Медіа (фото / відео / кружки)
 # ---------------------------------------------------------------------------
 
 
-async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def _finalize_proposal(context: ContextTypes.DEFAULT_TYPE, user, draft: dict) -> None:
+    content_type = draft.get("content_type") or (
+        "text" if draft.get("text_parts") else "photo"
+    )
+    item = {
+        "user_id": user.id,
+        "username": user.username,
+        "label": user_label(user.username, user.full_name),
+        "category": draft.get("category", "media"),
+        "format": draft.get("format", "anon"),
+        "signature": draft.get("signature"),
+        "content_type": content_type,
+        "media_type": content_type,
+        "file_id": draft.get("file_id"),
+        "path": draft.get("path"),
+        "text_parts": list(draft.get("text_parts") or []),
+        "status": "pending",
+    }
+
+    async def send_content_preview(admin_id: int) -> None:
+        if content_type == "text":
+            full_text = "\n".join(item["text_parts"])
+            for chunk in split_text(full_text):
+                await context.bot.send_message(
+                    chat_id=admin_id, text=chunk, disable_web_page_preview=True
+                )
+        else:
+            local_path = item.get("path")
+            file_input = (
+                local_path
+                if local_path and Path(local_path).is_file()
+                else item.get("file_id")
+            )
+            if not file_input:
+                raise TelegramError("Файл предложения не найден")
+            await send_media(
+                context.bot,
+                admin_id,
+                content_type,
+                file_input,
+                caption=None,
+                reply_markup=None,
+            )
+
+    sent = 0
+    for admin_id in sorted(ADMIN_IDS):
+        try:
+            await send_content_preview(admin_id)
+            control_text = proposal_admin_text(item)
+            control = await context.bot.send_message(
+                chat_id=admin_id,
+                text=control_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=proposal_admin_keyboard(item),
+            )
+            pending_media[f"{admin_id}:{control.message_id}"] = {
+                **item,
+                "admin_text": control_text,
+                "admin_caption": control_text,
+            }
+            sent += 1
+        except TelegramError as exc:
+            logger.warning(
+                "Не вдалося надіслати пропозицію адміністратору %s: %s", admin_id, exc
+            )
+
+    state.save()
+
+    if sent == 0:
+        remove_media_file(item.get("path"))
+        await context.bot.send_message(
+            chat_id=user.id,
+            text="❌ Не удалось отправить предложение на проверку. Попробуйте позже.",
+        )
+        return
+
+    try:
+        await context.bot.send_message(
+            chat_id=user.id,
+            text=(
+                "✅ Предложение отправлено на проверку. "
+                "Сообщение о результате придёт сюда."
+            ),
+        )
+    except TelegramError as exc:
+        logger.warning("Не вдалося повідомити користувача %s: %s", user.id, exc)
+
+
+async def handle_media_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     user = update.effective_user
     if (
@@ -768,12 +1093,32 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     ):
         return
 
+    draft = user_drafts.get(user.id)
+    if draft is None or draft.get("stage") != "content":
+        if draft is not None and draft.get("stage") == "text_parts":
+            await message.reply_text(
+                "Вы уже отправляете текст. Нажмите «Готово» или /cancel, "
+                "затем создайте новое предложение."
+            )
+        elif draft is not None and draft.get("stage") == "signature":
+            await message.reply_text(
+                "Сейчас нужно отправить подпись текстом. Или нажмите /cancel."
+            )
+        else:
+            await message.reply_text(
+                "Чтобы предложить материал, нажмите /start → «📤 Предложить материал»."
+            )
+        return
+
     if message.photo:
         attachment = message.photo[-1]
         media_type = "photo"
     elif message.video:
         attachment = message.video
         media_type = "video"
+    elif message.video_note:
+        attachment = message.video_note
+        media_type = "video_note"
     else:
         return
 
@@ -785,7 +1130,7 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     request_id = uuid.uuid4().hex[:12]
-    suffix = ".jpg" if media_type == "photo" else ".mp4"
+    suffix = {"photo": ".jpg", "video": ".mp4", "video_note": ".mp4"}[media_type]
     try:
         tg_file = await context.bot.get_file(attachment.file_id)
         if tg_file.file_path:
@@ -803,63 +1148,22 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
         return
 
-    label = user_label(user.username, user.full_name)
-    admin_caption = (
-        "📥 <b>Новый материал на модерацию</b>\n\n"
-        f"От: {label}\n"
-        f"ID: <code>{user.id}</code>\n"
-        f"Тип: {'фото' if media_type == 'photo' else 'видео'}\n\n"
-        "Опубликовать анонимно в чате?"
-    )
-    keyboard = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    "✅ Опубликовать", callback_data=f"media:approve:{user.id}"
-                ),
-                InlineKeyboardButton(
-                    "❌ Отклонить", callback_data=f"media:reject:{user.id}"
-                ),
-            ]
-        ]
+    draft.update(
+        {
+            "content_type": media_type,
+            "media_type": media_type,
+            "file_id": attachment.file_id,
+            "path": str(path),
+        }
     )
 
-    sent = 0
-    for admin_id in sorted(ADMIN_IDS):
-        try:
-            preview = await send_media(
-                context.bot,
-                admin_id,
-                media_type,
-                str(path),
-                caption=admin_caption,
-                reply_markup=keyboard,
-            )
-            pending_media[f"{admin_id}:{preview.message_id}"] = {
-                "user_id": user.id,
-                "label": label,
-                "media_type": media_type,
-                "path": str(path),
-                "admin_caption": admin_caption,
-                "status": "pending",
-            }
-            sent += 1
-        except TelegramError as exc:
-            logger.warning("Не вдалося надіслати медіа адміністратору %s: %s", admin_id, exc)
-
-    state.save()
-
-    if sent == 0:
-        remove_media_file(str(path))
-        await message.reply_text(
-            "❌ Не удалось передать материал на проверку. Попробуйте позже."
-        )
-        return
-
-    await message.reply_text(
-        "📨 Материал получен и отправлен на проверку. "
-        "Если его одобрят — он появится в чате анонимно, от имени бота."
-    )
+    if draft.get("format") == "signed":
+        draft["stage"] = "signature"
+        await message.reply_text("📎 Материал принят.")
+        await _ask_signature(context, message.chat_id)
+    else:
+        user_drafts.pop(user.id, None)
+        await _finalize_proposal(context, user, draft)
 
 
 # ---------------------------------------------------------------------------
@@ -872,11 +1176,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not query or not query.data:
         return
 
-    admin_id = query.from_user.id if query.from_user else None
-    if not is_admin(admin_id):
-        await query.answer("⛔ Недостаточно прав.", show_alert=True)
-        return
-
     parts = query.data.split(":", 2)
     if len(parts) < 2:
         await query.answer()
@@ -884,6 +1183,21 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     category = parts[0]
     action = parts[1]
     payload = parts[2] if len(parts) > 2 else ""
+
+    # Пользовательские кнопки (доступны всем, не только администраторам)
+    if category == "menu":
+        await handle_menu_callback(query, action, context)
+        return
+
+    if category == "prop":
+        await handle_proposal_callback(query, action, payload, context)
+        return
+
+    # Дальше — только администраторы
+    admin_id = query.from_user.id if query.from_user else None
+    if not is_admin(admin_id):
+        await query.answer("⛔ Недостаточно прав.", show_alert=True)
+        return
 
     if category == "settings":
         await query.answer()
@@ -896,6 +1210,155 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if category == "media":
         await handle_media_action(query, action, payload, context)
+        return
+
+    await query.answer()
+
+
+async def handle_menu_callback(query, action: str, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = query.from_user
+    if not user:
+        await query.answer()
+        return
+
+    if action == "join":
+        await query.answer()
+        user_drafts.pop(user.id, None)
+        awaiting_join_reply.add(user.id)
+        chat_id = query.message.chat.id if query.message else user.id
+        await send_welcome_text(context.bot, chat_id, state.welcome_message)
+        return
+
+    await query.answer()
+
+
+async def handle_proposal_callback(
+    query, action: str, payload: str, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    user = query.from_user
+    if not user:
+        await query.answer()
+        return
+    user_id = user.id
+
+    if action == "start":
+        if not await is_chat_member(context, user_id):
+            await query.answer(
+                "Предлагать материалы могут только участники чата.", show_alert=True
+            )
+            return
+        await query.answer()
+        user_drafts[user_id] = {"stage": "choose_category"}
+        text = (
+            "📂 Выберите категорию предложения:\n\n"
+            "📷 <b>Медиа</b> — фото, видео или кружок\n"
+            "📖 <b>Истории</b> — текст"
+        )
+        keyboard = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("📷 Медиа", callback_data="prop:category:media"),
+                    InlineKeyboardButton("📖 Истории", callback_data="prop:category:story"),
+                ],
+                [InlineKeyboardButton("❌ Отмена", callback_data="prop:cancel")],
+            ]
+        )
+        try:
+            await query.edit_message_text(
+                text, parse_mode=ParseMode.HTML, reply_markup=keyboard
+            )
+        except TelegramError:
+            await context.bot.send_message(
+                chat_id=user_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+        return
+
+    if action == "cancel":
+        user_drafts.pop(user_id, None)
+        await query.answer("Отменено.")
+        try:
+            await query.edit_message_text("❌ Действие отменено.")
+        except TelegramError:
+            pass
+        return
+
+    draft = user_drafts.get(user_id)
+    if draft is None:
+        await query.answer("Сессия устарела. Нажмите /start.", show_alert=True)
+        return
+
+    if action == "category":
+        if payload not in ("media", "story") or draft.get("stage") != "choose_category":
+            await query.answer("Вариант уже недоступен.", show_alert=True)
+            return
+        draft.update({"category": payload, "stage": "choose_format"})
+        await query.answer()
+        text = (
+            f"Категория: <b>{CATEGORY_LABELS[payload]}</b>\n\n"
+            "Выберите формат отправки предложения:"
+        )
+        keyboard = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("🕶 Анонимно", callback_data="prop:format:anon"),
+                    InlineKeyboardButton(
+                        "✍️ С подписью", callback_data="prop:format:signed"
+                    ),
+                ],
+                [InlineKeyboardButton("❌ Отмена", callback_data="prop:cancel")],
+            ]
+        )
+        await query.edit_message_text(
+            text, parse_mode=ParseMode.HTML, reply_markup=keyboard
+        )
+        return
+
+    if action == "format":
+        if payload not in ("anon", "signed") or draft.get("stage") != "choose_format":
+            await query.answer("Вариант уже недоступен.", show_alert=True)
+            return
+        draft.update(
+            {
+                "format": payload,
+                "stage": "content",
+                "content_type": None,
+                "text_parts": [],
+            }
+        )
+        await query.answer()
+        if draft.get("category") == "media":
+            prompt = "📤 Отправьте фото, видео или кружок (до 20 МБ)."
+        else:
+            prompt = (
+                "📝 Отправьте текст истории. Если текст длиннее 4096 символов — "
+                "отправьте его несколькими сообщениями, затем нажмите «Готово»."
+            )
+        await query.edit_message_text(
+            prompt,
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Отмена", callback_data="prop:cancel")]]
+            ),
+        )
+        return
+
+    if action == "done":
+        if draft.get("stage") != "text_parts" or not draft.get("text_parts"):
+            await query.answer("Сначала отправьте текст истории.", show_alert=True)
+            return
+        await query.answer()
+        try:
+            await query.edit_message_text("✅ Текст принят.")
+        except TelegramError:
+            pass
+        if draft.get("format") == "signed":
+            draft["stage"] = "signature"
+            await _ask_signature(context, user_id)
+        else:
+            user_drafts.pop(user_id, None)
+            await _finalize_proposal(context, user, draft)
         return
 
     await query.answer()
@@ -1007,7 +1470,7 @@ async def handle_settings_action(query, action: str, context) -> None:
         )
         lines += [
             "",
-            f"Материалов на модерации: <b>{pending_media_count}</b>",
+            f"Предложений на модерации: <b>{pending_media_count}</b>",
             "Решение по заявке принимается кнопками «Одобрить / Отклонить» "
             "в сообщении с заявкой.",
         ]
@@ -1030,11 +1493,23 @@ async def handle_settings_action(query, action: str, context) -> None:
                     f"❌ <code>{html.escape(str(CHAT_ID))}</code> — "
                     f"<code>{html.escape(str(exc))}</code>"
                 )
+        topic_media = (
+            f"✅ <code>{TOPIC_ID_MEDIA}</code>"
+            if TOPIC_ID_MEDIA is not None
+            else "❌ не настроена (TOPIC_ID_MEDIA)"
+        )
+        topic_stories = (
+            f"✅ <code>{TOPIC_ID_STORIES}</code>"
+            if TOPIC_ID_STORIES is not None
+            else "❌ не настроена (TOPIC_ID_STORIES)"
+        )
         await query.message.reply_text(
             "📊 <b>Статус бота</b>\n\n"
             f"Чат для публикаций: {chat_line}\n"
+            f"Тема медиа: {topic_media}\n"
+            f"Тема историй: {topic_stories}\n"
             f"Заявок на вступление в очереди: {pending_joins}\n"
-            f"Материалов на модерации: {pending_media_count}\n"
+            f"Предложений на модерации: {pending_media_count}\n"
             f"Администраторов: {len(ADMIN_IDS)}",
             parse_mode=ParseMode.HTML,
         )
@@ -1301,55 +1776,100 @@ async def handle_join_action(
         state.save()
 
 
+def _admin_message_is_media(message) -> bool:
+    return bool(
+        message is not None
+        and (
+            getattr(message, "photo", None)
+            or getattr(message, "video", None)
+            or getattr(message, "video_note", None)
+        )
+    )
+
+
+async def _finish_admin_item(query, item: dict | None, message, suffix: str) -> None:
+    if item is not None and item.get("admin_text"):
+        item["admin_text"] = proposal_admin_text(item)
+        await _edit_admin_text(query, item["admin_text"] + "\n\n" + suffix)
+        return
+    base_caption = (
+        item.get("admin_caption") if item else _message_html_caption(message)
+    ) or (
+        "📥 <b>Материал на модерацию</b>\n\n"
+        f"ID пользователя: <code>{item.get('user_id', '?') if item else '?'}</code>"
+    )
+    await _edit_admin_caption(query, base_caption + "\n\n" + suffix)
+
+
 async def handle_media_action(
     query, action: str, payload: str, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    if action not in ("approve", "reject"):
+    if action not in ("approve", "reject", "category"):
         await query.answer()
         return
 
     key = _callback_message_key(query)
-    if key in media_processed or key in media_in_progress:
-        await query.answer("Материал уже обработан.", show_alert=True)
-        return
-
     message = query.message
     item = pending_media.get(key) or pending_media.get(payload)
+
+    # ----- Смена категории (только для новых предложений) -----
+    if action == "category":
+        if item is None or not item.get("admin_text"):
+            await query.answer(
+                "Смена категории доступна только для новых предложений.",
+                show_alert=True,
+            )
+            return
+        if item.get("status") != "pending":
+            await query.answer("Предложение уже обработано.", show_alert=True)
+            return
+        await query.answer()
+        item["category"] = (
+            "story" if item.get("category", "media") == "media" else "media"
+        )
+        item["admin_text"] = proposal_admin_text(item)
+        try:
+            await query.edit_message_text(
+                text=item["admin_text"],
+                parse_mode=ParseMode.HTML,
+                reply_markup=proposal_admin_keyboard(item),
+            )
+        except TelegramError as exc:
+            logger.warning("Не вдалося змінити категорію в повідомленні: %s", exc)
+        state.save()
+        return
+
+    # ----- Схвалення / відхилення -----
+    if key in media_processed or key in media_in_progress:
+        await query.answer("Предложение уже обработано.", show_alert=True)
+        return
+
     user_id = _resolve_user_id(
         payload, message, item.get("user_id") if item else None
     )
     if user_id is None:
-        await query.answer("Некорректные данные материала.", show_alert=True)
+        await query.answer("Некорректные данные предложения.", show_alert=True)
         return
 
     await query.answer()
     media_in_progress.add(key)
     try:
-        base_caption = item.get("admin_caption") if item else _message_html_caption(message)
-        if not base_caption:
-            base_caption = (
-                "📥 <b>Материал на модерацию</b>\n\n"
-                f"ID пользователя: <code>{user_id}</code>"
-            )
-
         if action == "reject":
             media_processed.add(key)
             if item is not None:
                 item["status"] = "rejected"
                 remove_media_file(item.get("path"))
-            await _edit_admin_caption(
-                query, base_caption + "\n\n❌ <b>Отклонено</b>"
-            )
+            await _finish_admin_item(query, item, message, "❌ <b>Отклонено</b>")
             try:
                 await context.bot.send_message(
                     chat_id=user_id,
-                    text="❌ К сожалению, ваш материал отклонён модератором.",
+                    text="❌ К сожалению, ваше предложение отклонено модератором.",
                 )
             except TelegramError as exc:
                 logger.warning("Не вдалося повідомити користувача %s: %s", user_id, exc)
             return
 
-        # --- Публикация материала ---
+        # ----- Публикация -----
         if not CHAT_ID:
             await notify_admins(
                 context,
@@ -1358,62 +1878,121 @@ async def handle_media_action(
             )
             return
 
+        category = item.get("category", "media") if item else "media"
+        topic_id = target_topic_id(category)
+        if topic_id is None:
+            await notify_admins(context, missing_topic_message(category))
+            return
+
+        fmt = item.get("format", "anon") if item else "anon"
+        sig = item.get("signature") if item and fmt == "signed" else None
+        sig_line = signature_line(sig)
+        # Для caption (parse_mode=HTML) підпис потрібно екранувати.
+        sig_caption = html.escape(sig_line) if sig_line else None
+
+        content_type = None
+        text_parts: list[str] = []
+        if item is not None:
+            content_type = item.get("content_type") or item.get("media_type")
+            text_parts = list(item.get("text_parts") or [])
+            if text_parts:
+                content_type = "text"
+
+        # Старі (legacy) повідомлення-прев'ю з фото/відео в підписі
         photo_sizes = getattr(message, "photo", None) if message is not None else None
         video = getattr(message, "video", None) if message is not None else None
-        media_type = item.get("media_type") if item else None
-        if not media_type:
+        video_note_obj = (
+            getattr(message, "video_note", None) if message is not None else None
+        )
+        if not content_type:
             if photo_sizes:
-                media_type = "photo"
+                content_type = "photo"
             elif video is not None:
-                media_type = "video"
-
-        # Основний варіант — повторне завантаження локального файлу.
-        # Якщо процес перезапускався і файл зник — використовуємо file_id
-        # з повідомлення-прев'ю (це все одно нове анонімне повідомлення бота).
-        file_input: str | None = None
-        local_path = item.get("path") if item else None
-        if local_path and Path(local_path).is_file():
-            file_input = local_path
-        elif media_type == "photo" and photo_sizes:
-            file_input = photo_sizes[-1].file_id
-        elif media_type == "video" and video is not None:
-            file_input = video.file_id
-        elif photo_sizes:
-            media_type = "photo"
-            file_input = photo_sizes[-1].file_id
-        elif video is not None:
-            media_type = "video"
-            file_input = video.file_id
-
-        if not media_type or not file_input:
-            await notify_admins(
-                context,
-                "❌ Не удалось найти файл для публикации. "
-                "Попросите пользователя отправить материал ещё раз.",
-            )
-            return
+                content_type = "video"
+            elif video_note_obj is not None:
+                content_type = "video_note"
 
         if item is not None:
             item["status"] = "processing"
+
         try:
-            await send_media(
-                context.bot,
-                CHAT_ID,
-                media_type,
-                file_input,
-                caption=None,
-                reply_markup=None,
-            )
+            if content_type == "text":
+                full_text = "\n".join(text_parts)
+                if not full_text.strip():
+                    raise TelegramError("Текст предложения пуст")
+                if sig_line:
+                    full_text = full_text + "\n\n" + sig_line
+                for chunk in split_text(full_text):
+                    await context.bot.send_message(
+                        chat_id=CHAT_ID,
+                        message_thread_id=topic_id,
+                        text=chunk,
+                        disable_web_page_preview=True,
+                    )
+                user_text = "✅ Ваше предложение опубликовано в чате"
+                user_text += " с подписью." if sig_line else " анонимно, от имени бота."
+            else:
+                file_input: str | None = None
+                local_path = item.get("path") if item else None
+                if local_path and Path(local_path).is_file():
+                    file_input = local_path
+                elif item and item.get("file_id"):
+                    file_input = item.get("file_id")
+                elif content_type == "photo" and photo_sizes:
+                    file_input = photo_sizes[-1].file_id
+                elif content_type == "video" and video is not None:
+                    file_input = video.file_id
+                elif content_type == "video_note" and video_note_obj is not None:
+                    file_input = video_note_obj.file_id
+
+                if content_type == "photo" and not photo_sizes and item is None:
+                    file_input = None
+
+                if not content_type or not file_input:
+                    raise TelegramError("Файл предложения не найден")
+
+                if content_type == "video_note":
+                    published = await send_media(
+                        context.bot,
+                        CHAT_ID,
+                        "video_note",
+                        file_input,
+                        caption=None,
+                        reply_markup=None,
+                        message_thread_id=topic_id,
+                    )
+                    if sig_line:
+                        # Подпись к кружку — отдельным сообщением-ответом на кружок.
+                        await context.bot.send_message(
+                            chat_id=CHAT_ID,
+                            message_thread_id=topic_id,
+                            text=sig_line,
+                            reply_to_message_id=published.message_id,
+                            allow_sending_without_reply=True,
+                        )
+                else:
+                    await send_media(
+                        context.bot,
+                        CHAT_ID,
+                        content_type,
+                        file_input,
+                        caption=sig_caption,
+                        reply_markup=None,
+                        message_thread_id=topic_id,
+                    )
+                user_text = "✅ Ваш материал опубликован в чате"
+                user_text += " с подписью." if sig_line else " анонимно, от имени бота."
         except TelegramError as exc:
-            logger.error("Не вдалося опублікувати медіа %s: %s", key, exc)
+            logger.error("Не вдалося опублікувати пропозицію %s: %s", key, exc)
             if item is not None:
                 item["status"] = "pending"
             await notify_admins(
                 context,
-                "❌ Не удалось опубликовать материал в чате:\n"
+                "❌ Не удалось опубликовать предложение в чате:\n"
                 f"<code>{html.escape(str(exc))}</code>\n\n"
                 "Проверьте, что бот является администратором чата с правом публикации, "
-                "и нажмите «Опубликовать» ещё раз.",
+                "а также что темы <code>TOPIC_ID_MEDIA</code>/<code>TOPIC_ID_STORIES</code> "
+                "указаны верно. Затем нажмите «Опубликовать» ещё раз.",
             )
             return
 
@@ -1421,14 +2000,14 @@ async def handle_media_action(
         if item is not None:
             item["status"] = "approved"
             remove_media_file(item.get("path"))
-        await _edit_admin_caption(
-            query, base_caption + "\n\n✅ <b>Опубликовано анонимно</b>"
+        result_suffix = (
+            "✅ <b>Опубликовано (с подписью)</b>"
+            if sig_line
+            else "✅ <b>Опубликовано анонимно</b>"
         )
+        await _finish_admin_item(query, item, message, result_suffix)
         try:
-            await context.bot.send_message(
-                chat_id=user_id,
-                text="✅ Ваш материал опубликован в чате анонимно, от имени бота.",
-            )
+            await context.bot.send_message(chat_id=user_id, text=user_text)
         except TelegramError as exc:
             logger.warning("Не вдалося повідомити користувача %s: %s", user_id, exc)
     finally:
@@ -1547,6 +2126,28 @@ async def _diagnose_chat_target(bot) -> None:
                 getattr(chat, "title", None),
                 chat.id,
             )
+            missing_topics = []
+            if TOPIC_ID_MEDIA is None:
+                missing_topics.append("TOPIC_ID_MEDIA (тема «Медиа»)")
+            if TOPIC_ID_STORIES is None:
+                missing_topics.append("TOPIC_ID_STORIES (тема «Истории»)")
+            if missing_topics:
+                warning = (
+                    "⚠️ <b>Не настроены темы для публикаций.</b>\n\n"
+                    + "\n".join(f"• <code>{html.escape(x.split(' ')[0])}</code> — {html.escape(x.split(' ', 1)[1])}" for x in missing_topics)
+                    + "\n\nДобавьте ID тем (thread) форума в переменные среды Render "
+                    "и перезапустите бота. Без них кнопка «Опубликовать» для соответствующей "
+                    "категории не сработает."
+                )
+                for admin_id in sorted(ADMIN_IDS):
+                    try:
+                        await bot.send_message(
+                            chat_id=admin_id, text=warning, parse_mode=ParseMode.HTML
+                        )
+                    except TelegramError as exc:
+                        logger.warning(
+                            "Не вдалося попередити адміністратора %s: %s", admin_id, exc
+                        )
             return
         except TelegramError as exc:
             logger.error("Чат для публикаций %r недоступен: %s", CHAT_ID, exc)
@@ -1659,7 +2260,9 @@ def main() -> None:
     application.add_handler(CommandHandler("setchat", cmd_setchat))
     application.add_handler(CommandHandler("cancel", cmd_cancel))
     application.add_handler(
-        MessageHandler(filters.PHOTO | filters.VIDEO, handle_media)
+        MessageHandler(
+            filters.PHOTO | filters.VIDEO | filters.VIDEO_NOTE, handle_media_input
+        )
     )
     application.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
