@@ -11,8 +11,10 @@ import html
 import json
 import logging
 import os
+import random
 import re
 import tempfile
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -159,6 +161,16 @@ class State:
         self.pending_media: dict[str, dict] = {}
         # Скарги на користувачів: complaint_id -> {reporter_id, offender_*, text, status, ...}
         self.complaints: dict[str, dict] = {}
+        # Завдання для «Потерпеть»: task_id -> {id, text, level, catalog_message_id, created_at}
+        self.tasks: dict[str, dict] = {}
+        # Досягнення: ach_id -> {id, name, description, condition_type, threshold, created_at}
+        self.achievements: dict[str, dict] = {}
+        # Статистика користувачів: str(user_id) -> {...}
+        self.user_stats: dict[str, dict] = {}
+        # Отримані досягнення: str(user_id) -> {ach_id: {earned_at, source}}
+        self.user_achievements: dict[str, dict] = {}
+        # Активні сесії «Потерпеть»: user_id -> {...}
+        self.patience_sessions: dict[int, dict] = {}
 
         # Upstash Redis REST (безкоштовний тариф, без картки)
         self.upstash_url = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
@@ -181,6 +193,11 @@ class State:
             "join_requests": self.join_requests,
             "pending_media": self.pending_media,
             "complaints": self.complaints,
+            "tasks": self.tasks,
+            "achievements": self.achievements,
+            "user_stats": self.user_stats,
+            "user_achievements": self.user_achievements,
+            "patience_sessions": self.patience_sessions,
         }
 
     def _apply_data(self, data: dict) -> None:
@@ -226,6 +243,45 @@ class State:
             for cid, complaint in saved_complaints.items():
                 if isinstance(cid, str) and isinstance(complaint, dict):
                     self.complaints[cid] = complaint
+
+        self.tasks.clear()
+        saved_tasks = data.get("tasks")
+        if isinstance(saved_tasks, dict):
+            for tid, task in saved_tasks.items():
+                if isinstance(tid, str) and isinstance(task, dict):
+                    self.tasks[tid] = task
+
+        self.achievements.clear()
+        saved_achievements = data.get("achievements")
+        if isinstance(saved_achievements, dict):
+            for aid, ach in saved_achievements.items():
+                if isinstance(aid, str) and isinstance(ach, dict):
+                    self.achievements[aid] = ach
+
+        self.user_stats.clear()
+        saved_stats = data.get("user_stats")
+        if isinstance(saved_stats, dict):
+            for uid, stats in saved_stats.items():
+                if isinstance(uid, str) and isinstance(stats, dict):
+                    self.user_stats[uid] = stats
+
+        self.user_achievements.clear()
+        saved_user_ach = data.get("user_achievements")
+        if isinstance(saved_user_ach, dict):
+            for uid, earned in saved_user_ach.items():
+                if isinstance(uid, str) and isinstance(earned, dict):
+                    self.user_achievements[uid] = earned
+
+        self.patience_sessions.clear()
+        saved_sessions = data.get("patience_sessions")
+        if isinstance(saved_sessions, dict):
+            for uid, session in saved_sessions.items():
+                try:
+                    uid_int = int(uid)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(session, dict):
+                    self.patience_sessions[uid_int] = session
 
     def _load(self) -> None:
         try:
@@ -378,6 +434,27 @@ def _parse_topic_id(*names: str) -> int | None:
 # ID тем (thread) одного форуму/супергрупи, куди публікуються пропозиції.
 TOPIC_ID_MEDIA = _parse_topic_id("TOPIC_ID_MEDIA", "MEDIA_TOPIC_ID")
 TOPIC_ID_STORIES = _parse_topic_id("TOPIC_ID_STORIES", "STORIES_TOPIC_ID")
+# Тема форуму, де лежить каталог завдань (бот сам публікує туди завдання)
+TOPIC_ID_TASKS = _parse_topic_id("TOPIC_ID_TASKS", "TASKS_TOPIC_ID")
+# Тема форуму, де бот реагує на слово «потерпеть» та +уровень/-уровень
+TOPIC_ID_PATIENCE = _parse_topic_id("TOPIC_ID_PATIENCE", "PATIENCE_TOPIC_ID")
+
+
+def _env_crosspost_channel() -> int | str | None:
+    raw = (
+        os.getenv("CROSSPOST_CHANNEL_ID", "").strip()
+        or os.getenv("CROSSPOST_CHAT_ID", "").strip()
+    )
+    ref = parse_chat_ref(raw)
+    if raw and ref is None:
+        logger.error(
+            "CROSSPOST_CHANNEL_ID має бути числом або @username, отримано: %r", raw
+        )
+    return ref
+
+
+# Канал/група (без тем), куди дублюються всі схвалені публікації
+CROSSPOST_CHANNEL_ID: int | str | None = _env_crosspost_channel()
 
 CATEGORY_LABELS = {"media": "Медиа", "story": "Истории"}
 FORMAT_LABELS = {"anon": "Анонимно", "signed": "С подписью"}
@@ -396,6 +473,11 @@ MAX_REJECT_REASON_LENGTH = 1000
 join_requests: dict[str, dict] = state.join_requests
 pending_media: dict[str, dict] = state.pending_media
 complaints: dict[str, dict] = state.complaints
+tasks: dict[str, dict] = state.tasks
+achievements: dict[str, dict] = state.achievements
+user_stats: dict[str, dict] = state.user_stats
+user_achievements: dict[str, dict] = state.user_achievements
+patience_sessions: dict[int, dict] = state.patience_sessions
 # user_id -> активний request_id (відновлюємо зі збережених заявок)
 user_join_request: dict[int, str] = {}
 
@@ -424,6 +506,11 @@ pending_rejections: dict[int, dict] = {}
 # Чернетки скарг: user_id -> {stage, offender_id, offender_username, offender_label, text}
 complaint_drafts: dict[int, dict] = {}
 complaint_in_progress: set[str] = set()
+# Адмін-флоу для керування завданнями/досягненнями: admin_id -> {type, step, ...}
+admin_flows: dict[int, dict] = {}
+# Рівні складності завдань
+MIN_TASK_LEVEL = 1
+MAX_TASK_LEVEL = 5
 
 # Захист від повторного/паралельного натискання кнопок
 join_processed: set[str] = set()
@@ -506,11 +593,14 @@ async def send_media(
     reply_markup: InlineKeyboardMarkup | None = None,
     message_thread_id: int | None = None,
     reply_to_message_id: int | None = None,
+    has_spoiler: bool = False,
 ):
     """Надіслати фото/відео/кружок як НОВЕ повідомлення (без forward і даних відправника)."""
     kwargs: dict = {"chat_id": chat_id, "reply_markup": reply_markup}
     if message_thread_id is not None:
         kwargs["message_thread_id"] = message_thread_id
+    if has_spoiler:
+        kwargs["has_spoiler"] = True
     if reply_to_message_id is not None:
         kwargs["reply_to_message_id"] = reply_to_message_id
         kwargs["allow_sending_without_reply"] = True
@@ -523,6 +613,8 @@ async def send_media(
             kwargs.update(caption=caption, parse_mode=ParseMode.HTML)
         return await bot.send_video(video=path, **kwargs)
     if media_type == "video_note":
+        # Telegram Bot API поки не підтримує has_spoiler для відеокружків (video_note).
+        kwargs.pop("has_spoiler", None)
         return await bot.send_video_note(video_note=path, **kwargs)
     raise ValueError(f"Неподдерживаемый тип медиа: {media_type}")
 
@@ -669,6 +761,10 @@ def settings_keyboard() -> InlineKeyboardMarkup:
                     "🚩 Текущие жалобы", callback_data="settings:complaints"
                 )
             ],
+            [
+                InlineKeyboardButton("🎯 Задания", callback_data="admin:tasks_menu"),
+                InlineKeyboardButton("🏆 Достижения", callback_data="admin:ach_menu"),
+            ],
             [InlineKeyboardButton("📊 Статус", callback_data="settings:status")],
         ]
     )
@@ -780,7 +876,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if member:
         text += (
             "\n\n📤 «Предложить материал» — фото, видео, кружок или текстовая история.\n"
-            "🚩 «Пожаловаться на пользователя» — сообщить администрации о нарушителе."
+            "🚩 «Пожаловаться на пользователя» — сообщить администрации о нарушителе.\n"
+            "⏳ «Терпеть» — задания на выдержку, каталог и достижения."
         )
     else:
         text += "\n\nℹ️ Предлагать материалы и жаловаться могут только участники чата."
@@ -799,6 +896,9 @@ def main_menu_keyboard(member: bool) -> InlineKeyboardMarkup:
                     "🚩 Пожаловаться на пользователя", callback_data="report:start"
                 )
             ]
+        )
+        rows.append(
+            [InlineKeyboardButton("⏳ Терпеть", callback_data="wait:open")]
         )
     rows.append(
         [
@@ -863,6 +963,7 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     user_drafts.pop(user.id, None)
     pending_rejections.pop(user.id, None)
     complaint_drafts.pop(user.id, None)
+    admin_flows.pop(user.id, None)
     await message.reply_text("Отменено.")
 
 
@@ -893,6 +994,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     # --- Адміністратор вводить новий текст вітального повідомлення / ID чату ---
     if is_admin(user.id):
+        if user.id in admin_flows:
+            await handle_admin_flow_text(update, context, message.text)
+            return
         if user.id in pending_rejections:
             reason = message.text.strip()
             if not reason:
@@ -926,6 +1030,26 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             state.set_welcome(new_text)
             await message.reply_text("✅ Приветственное сообщение обновлено.")
             await message.reply_text("Предварительный просмотр:\n\n" + new_text)
+        return
+
+    # --- Рівень складності та тригер «потерпеть» в особистих повідомленнях ---
+    low_text = message.text.strip().lower()
+    if low_text in ("+уровень", "-уровень"):
+        await process_level_command(
+            context, user, message, 1 if low_text == "+уровень" else -1, "dm"
+        )
+        return
+    if re.fullmatch(r"потерпеть[!?.]*", low_text):
+        if await is_chat_member(context, user.id):
+            await message.reply_text(
+                patience_menu_text(),
+                parse_mode=ParseMode.HTML,
+                reply_markup=patience_menu_keyboard(),
+            )
+        else:
+            await message.reply_text(
+                "Раздел «Терпеть» доступен только участникам чата."
+            )
         return
 
     # --- Чернетка скарги на користувача ---
@@ -1363,6 +1487,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await handle_report_callback(query, action, payload, context)
         return
 
+    if category == "wait":
+        await handle_patience_callback(query, action, payload, context)
+        return
+
     # Дальше — только администраторы
     admin_id = query.from_user.id if query.from_user else None
     if not is_admin(admin_id):
@@ -1384,6 +1512,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if category == "settings":
         await query.answer()
         await handle_settings_action(query, action, context)
+        return
+
+    if category == "admin":
+        await handle_admin_callback(query, action, payload, context)
         return
 
     if category == "complaint":
@@ -1877,6 +2009,1127 @@ async def _notify_reporter(context: ContextTypes.DEFAULT_TYPE, item: dict, text:
         logger.warning("Не вдалося повідомити заявника %s: %s", reporter_id, exc)
 
 
+# ---------------------------------------------------------------------------
+# «Потерпеть»: задания, сессии, достижения
+# ---------------------------------------------------------------------------
+
+ACHIEVEMENT_TYPE_LABELS = {
+    "time": "Время терпения",
+    "tasks": "Количество заданий",
+    "streak": "Серия дней",
+    "manual": "Вручную",
+}
+
+
+def get_user_stats(user_id: int) -> dict:
+    return user_stats.setdefault(
+        str(user_id),
+        {
+            "total_patience_seconds": 0,
+            "sessions_count": 0,
+            "completed_total": 0,
+            "completed_by_level": {},
+            "last_session_date": None,
+            "streak_days": 0,
+        },
+    )
+
+
+def format_duration(seconds: int | float) -> str:
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    parts: list[str] = []
+    if hours:
+        parts.append(f"{hours} ч")
+    if minutes:
+        parts.append(f"{minutes} мин")
+    if secs or not parts:
+        parts.append(f"{secs} сек")
+    return " ".join(parts)
+
+
+def achievement_condition_text(ach: dict) -> str:
+    ctype = ach.get("condition_type", "manual")
+    threshold = int(ach.get("threshold") or 0)
+    if ctype == "time":
+        return f"время терпения не менее {threshold} мин"
+    if ctype == "tasks":
+        return f"выполнить {threshold} заданий"
+    if ctype == "streak":
+        return f"серия из {threshold} дней подряд"
+    return "выдаётся администратором"
+
+
+def catalog_url() -> str | None:
+    override = os.getenv("TASKS_CATALOG_URL", "").strip()
+    if override:
+        return override
+    if CHAT_ID is None or TOPIC_ID_TASKS is None:
+        return None
+    if isinstance(CHAT_ID, int):
+        raw = str(abs(CHAT_ID))
+        internal = raw[3:] if raw.startswith("100") and len(raw) > 3 else raw
+        return f"https://t.me/c/{internal}/{TOPIC_ID_TASKS}"
+    if isinstance(CHAT_ID, str) and CHAT_ID.startswith("@"):
+        return f"https://t.me/{CHAT_ID[1:]}/{TOPIC_ID_TASKS}"
+    return None
+
+
+def patience_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("📚 Каталог заданий", callback_data="wait:catalog")],
+            [
+                InlineKeyboardButton("🎯 Дай задание", callback_data="wait:give"),
+                InlineKeyboardButton("🏆 Достижения", callback_data="wait:achievements"),
+            ],
+        ]
+    )
+
+
+def patience_menu_text() -> str:
+    return "⏳ <b>Потерпеть</b>\n\nВыберите раздел:"
+
+
+def patience_level_keyboard() -> InlineKeyboardMarkup:
+    row = [
+        InlineKeyboardButton(str(level), callback_data=f"wait:level:{level}")
+        for level in range(MIN_TASK_LEVEL, MAX_TASK_LEVEL + 1)
+    ]
+    return InlineKeyboardMarkup(
+        [row, [InlineKeyboardButton("⬅️ Назад", callback_data="wait:open")]]
+    )
+
+
+def sorted_tasks() -> list[dict]:
+    return sorted(
+        tasks.values(),
+        key=lambda t: (
+            int(t.get("level", 1)),
+            str(t.get("created_at", "")),
+            str(t.get("id", "")),
+        ),
+    )
+
+
+def sorted_achievements() -> list[dict]:
+    return sorted(
+        achievements.values(),
+        key=lambda a: (str(a.get("created_at", "")), str(a.get("id", ""))),
+    )
+
+
+def pick_task_for_session(session: dict) -> tuple[dict, int] | None:
+    """Вибрати завдання для поточного рівня; іноді — із сусіднього рівня."""
+
+    def candidates(level: int) -> list[dict]:
+        return [
+            t for t in tasks.values() if int(t.get("level", 1)) == int(level)
+        ]
+
+    level = int(session.get("level", 1))
+    current = candidates(level)
+    used_map: dict = session.setdefault("used", {})
+
+    if not current:
+        # Поточний рівень порожній — шукаємо сусідній, де є завдання.
+        for neighbor in (level - 1, level + 1, level - 2, level + 2):
+            if MIN_TASK_LEVEL <= neighbor <= MAX_TASK_LEVEL and candidates(neighbor):
+                level = neighbor
+                current = candidates(level)
+                break
+        if not current:
+            return None
+
+    used = list(used_map.get(str(level), []))
+    unused = [t for t in current if t.get("id") not in used]
+
+    if not unused:
+        # Усі завдання рівня використані — починаємо коло заново.
+        used_map[str(level)] = []
+        used = []
+        # Іноді беремо завдання із сусіднього рівня (25%).
+        if random.random() < 0.25:
+            neighbors = [
+                lvl
+                for lvl in (level - 1, level + 1)
+                if MIN_TASK_LEVEL <= lvl <= MAX_TASK_LEVEL and candidates(lvl)
+            ]
+            if neighbors:
+                neighbor = random.choice(neighbors)
+                n_used = list(used_map.get(str(neighbor), []))
+                n_candidates = candidates(neighbor)
+                n_unused = [t for t in n_candidates if t.get("id") not in n_used]
+                if not n_unused:
+                    used_map[str(neighbor)] = []
+                    n_unused = n_candidates
+                task = random.choice(n_unused)
+                used_map.setdefault(str(neighbor), []).append(task["id"])
+                return task, neighbor
+        unused = current
+
+    task = random.choice(unused)
+    used_map.setdefault(str(level), []).append(task["id"])
+    return task, level
+
+
+async def send_next_patience_task(context: ContextTypes.DEFAULT_TYPE, session: dict) -> None:
+    picked = pick_task_for_session(session)
+    if picked is None:
+        # Завдань немає — завершуємо сесію з нульовим результатом.
+        user_id = session.get("user_id")
+        chat_id = session.get("chat_id")
+        thread_id = session.get("thread_id")
+        if isinstance(user_id, int):
+            patience_sessions.pop(user_id, None)
+            state.save()
+        text = "😔 Задания закончились. Сессия завершена."
+        await _send_patience_message(context, chat_id, thread_id, text)
+        return
+
+    task, task_level = picked
+    session["last_task_id"] = task.get("id")
+    session["last_task_level"] = task_level
+    session["last_task_message_id"] = None
+    text = (
+        "🎯 <b>Задание</b>\n"
+        f"Уровень: <b>{task_level}</b>\n\n"
+        f"{html.escape(str(task.get('text', '')))}"
+    )
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("⏭ Пропустить", callback_data="wait:skip"),
+                InlineKeyboardButton("➡️ Следующее", callback_data="wait:next"),
+            ],
+            [InlineKeyboardButton("🏁 Завершить", callback_data="wait:finish")],
+        ]
+    )
+    msg = await _send_patience_message(
+        context,
+        session.get("chat_id"),
+        session.get("thread_id"),
+        text,
+        reply_markup=keyboard,
+    )
+    if msg is not None:
+        session["last_task_message_id"] = getattr(msg, "message_id", None)
+    state.save()
+
+
+async def _send_patience_message(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id,
+    thread_id: int | None,
+    text: str,
+    *,
+    parse_mode: str | None = ParseMode.HTML,
+    reply_markup: InlineKeyboardMarkup | None = None,
+):
+    kwargs: dict = {"chat_id": chat_id, "text": text}
+    if thread_id is not None:
+        kwargs["message_thread_id"] = thread_id
+    if parse_mode:
+        kwargs["parse_mode"] = parse_mode
+    if reply_markup is not None:
+        kwargs["reply_markup"] = reply_markup
+    return await context.bot.send_message(**kwargs)
+
+
+def evaluate_achievements(user_id: int) -> list[dict]:
+    stats = get_user_stats(user_id)
+    earned = user_achievements.setdefault(str(user_id), {})
+    new_achievements: list[dict] = []
+    for ach in sorted_achievements():
+        if ach.get("id") in earned:
+            continue
+        ctype = ach.get("condition_type", "manual")
+        threshold = int(ach.get("threshold") or 0)
+        ok = False
+        if ctype == "time":
+            ok = int(stats.get("total_patience_seconds", 0)) >= threshold * 60
+        elif ctype == "tasks":
+            ok = int(stats.get("completed_total", 0)) >= threshold
+        elif ctype == "streak":
+            ok = int(stats.get("streak_days", 0)) >= threshold
+        if ok:
+            earned[ach["id"]] = {
+                "earned_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "source": "auto",
+            }
+            new_achievements.append(ach)
+    return new_achievements
+
+
+async def finish_patience_session(
+    context: ContextTypes.DEFAULT_TYPE, user_id: int, session: dict
+) -> None:
+    elapsed = max(0, int(time.time() - float(session.get("started_at", time.time()))))
+    completed: dict = session.get("completed_by_level") or {}
+    total_completed = sum(int(v) for v in completed.values())
+
+    stats = get_user_stats(user_id)
+    stats["total_patience_seconds"] = int(stats.get("total_patience_seconds", 0)) + elapsed
+    stats["sessions_count"] = int(stats.get("sessions_count", 0)) + 1
+    stats["completed_total"] = int(stats.get("completed_total", 0)) + total_completed
+    cbl = stats.setdefault("completed_by_level", {})
+    for lvl, cnt in completed.items():
+        cbl[str(lvl)] = int(cbl.get(str(lvl), 0)) + int(cnt)
+
+    now = datetime.now(timezone.utc)
+    today = now.date().isoformat()
+    yesterday = (now.date() - timedelta(days=1)).isoformat()
+    last_date = stats.get("last_session_date")
+    if last_date == today:
+        pass
+    elif last_date == yesterday:
+        stats["streak_days"] = int(stats.get("streak_days", 0)) + 1
+    else:
+        stats["streak_days"] = 1
+    stats["last_session_date"] = today
+
+    new_achievements = evaluate_achievements(user_id)
+    state.save()
+
+    lines = [
+        "🏁 <b>Сессия завершена!</b>",
+        "",
+        f"⏱ Время: <b>{format_duration(elapsed)}</b>",
+        f"✅ Выполнено заданий: <b>{total_completed}</b>",
+    ]
+    if completed:
+        lines.append("По уровням:")
+        for lvl in sorted(completed, key=lambda x: int(x)):
+            if int(completed[lvl]) > 0:
+                lines.append(f"• Уровень {lvl}: {int(completed[lvl])}")
+    else:
+        lines.append("По уровням: выполненных заданий нет")
+    if int(session.get("skipped", 0)) > 0:
+        lines.append(f"⏭ Пропущено: {int(session['skipped'])}")
+    if new_achievements:
+        lines.append("")
+        lines.append("🏆 <b>Новые достижения:</b>")
+        for ach in new_achievements:
+            lines.append(
+                f"• <b>{html.escape(str(ach.get('name', '')))}</b> — "
+                f"{html.escape(str(ach.get('description', '')))}"
+            )
+
+    await _send_patience_message(
+        context,
+        session.get("chat_id"),
+        session.get("thread_id"),
+        "\n".join(lines),
+    )
+
+
+async def process_level_command(
+    context: ContextTypes.DEFAULT_TYPE,
+    user,
+    message,
+    delta: int,
+    mode: str,
+) -> None:
+    session = patience_sessions.get(user.id)
+    if session is None:
+        if mode == "dm":
+            await message.reply_text(
+                "Сначала начните сессию: «🎯 Дай задание» (кнопка «Терпеть» в /start)."
+            )
+        return
+
+    if session.get("mode") != mode:
+        if mode == "dm":
+            await message.reply_text(
+                "Ваша сессия начата в чате — изменить уровень можно там, в теме «потерпеть»."
+            )
+        return
+
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    thread_id = getattr(message, "message_thread_id", None)
+    if mode == "chat":
+        if session.get("chat_id") != chat_id:
+            return
+        if session.get("thread_id") is not None and thread_id != session.get("thread_id"):
+            return
+
+    old_level = int(session.get("level", MIN_TASK_LEVEL))
+    new_level = max(MIN_TASK_LEVEL, min(MAX_TASK_LEVEL, old_level + delta))
+    session["level"] = new_level
+    state.save()
+    text = f"🎚 Уровень изменён: <b>{new_level}</b>. Следующие задания будут этого уровня."
+    if mode == "dm":
+        await message.reply_text(text, parse_mode=ParseMode.HTML)
+    else:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            message_thread_id=thread_id,
+            text=text,
+            parse_mode=ParseMode.HTML,
+        )
+
+
+def _session_for_query(query) -> dict | None:
+    user_id = query.from_user.id if query.from_user else None
+    if user_id is None:
+        return None
+    session = patience_sessions.get(user_id)
+    if not session:
+        return None
+    msg = query.message
+    chat_id = getattr(getattr(msg, "chat", None), "id", None)
+    if session.get("chat_id") != chat_id:
+        return None
+    if session.get("mode") == "chat":
+        thread_id = getattr(msg, "message_thread_id", None)
+        if session.get("thread_id") is not None and thread_id != session.get("thread_id"):
+            return None
+    return session
+
+
+async def handle_patience_callback(
+    query, action: str, payload: str, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    user = query.from_user
+    if not user:
+        await query.answer()
+        return
+    user_id = user.id
+
+    if action in ("open", "menu"):
+        is_private = getattr(getattr(query.message, "chat", None), "type", None) == "private"
+        if is_private and not await is_chat_member(context, user_id):
+            await query.answer(
+                "Раздел «Терпеть» доступен только участникам чата.", show_alert=True
+            )
+            return
+        await query.answer()
+        text = patience_menu_text()
+        keyboard = patience_menu_keyboard()
+        try:
+            await query.edit_message_text(
+                text, parse_mode=ParseMode.HTML, reply_markup=keyboard
+            )
+        except TelegramError:
+            await query.message.reply_text(
+                text, parse_mode=ParseMode.HTML, reply_markup=keyboard
+            )
+        return
+
+    if action == "catalog":
+        await query.answer()
+        url = catalog_url()
+        if not url:
+            await query.message.reply_text(
+                "📚 Каталог заданий пока не настроен. Администратору нужно указать "
+                "TOPIC_ID_TASKS (или TASKS_CATALOG_URL)."
+            )
+            return
+        await query.message.reply_text(f"📚 Каталог заданий: {url}")
+        return
+
+    if action == "achievements":
+        await query.answer()
+        stats = get_user_stats(user_id)
+        earned = user_achievements.get(str(user_id), {})
+        lines = [
+            "🏆 <b>Достижения</b>",
+            "",
+            f"⏱ Всего времени терпения: <b>{format_duration(stats.get('total_patience_seconds', 0))}</b>",
+            f"✅ Выполнено заданий: <b>{int(stats.get('completed_total', 0))}</b>",
+            f"🔥 Серия дней: <b>{int(stats.get('streak_days', 0))}</b>",
+            "",
+            "<b>Полученные:</b>",
+        ]
+        earned_lines: list[str] = []
+        available_lines: list[str] = []
+        for ach in sorted_achievements():
+            name = html.escape(str(ach.get("name", "")))
+            desc = html.escape(str(ach.get("description", "")))
+            if ach.get("id") in earned:
+                date = str(earned[ach["id"]].get("earned_at", ""))[:10]
+                earned_lines.append(
+                    f"✅ <b>{name}</b> — {desc}" + (f" <i>({date})</i>" if date else "")
+                )
+            else:
+                available_lines.append(
+                    f"🔒 <b>{name}</b> — {desc} <i>({html.escape(achievement_condition_text(ach))})</i>"
+                )
+        lines += earned_lines or ["— пока нет"]
+        lines += ["", "<b>Доступные:</b>"]
+        lines += available_lines or ["— нет"]
+        await query.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        return
+
+    if action == "give":
+        is_private = getattr(getattr(query.message, "chat", None), "type", None) == "private"
+        if is_private and not await is_chat_member(context, user_id):
+            await query.answer(
+                "Раздел «Терпеть» доступен только участникам чата.", show_alert=True
+            )
+            return
+        if user_id in patience_sessions:
+            await query.answer(
+                "У вас уже есть активная сессия. Завершите её кнопкой «🏁 Завершить».",
+                show_alert=True,
+            )
+            return
+        if not tasks:
+            await query.answer(
+                "Заданий пока нет — администратор ещё не добавил задания.", show_alert=True
+            )
+            return
+        await query.answer()
+        text = "🎯 Выберите уровень сложности для сессии:"
+        keyboard = patience_level_keyboard()
+        try:
+            await query.edit_message_text(text, reply_markup=keyboard)
+        except TelegramError:
+            await query.message.reply_text(text, reply_markup=keyboard)
+        return
+
+    if action == "level":
+        try:
+            level = int(payload)
+        except (TypeError, ValueError):
+            await query.answer("Некорректный уровень.", show_alert=True)
+            return
+        if level < MIN_TASK_LEVEL or level > MAX_TASK_LEVEL:
+            await query.answer("Некорректный уровень.", show_alert=True)
+            return
+        if user_id in patience_sessions:
+            await query.answer("У вас уже есть активная сессия.", show_alert=True)
+            return
+        if not tasks:
+            await query.answer("Заданий пока нет.", show_alert=True)
+            return
+        await query.answer()
+        msg = query.message
+        chat = getattr(msg, "chat", None)
+        mode = "dm" if getattr(chat, "type", None) == "private" else "chat"
+        thread_id = None
+        if mode == "chat":
+            thread_id = getattr(msg, "message_thread_id", None)
+            if thread_id is None:
+                thread_id = TOPIC_ID_PATIENCE
+        session = {
+            "user_id": user_id,
+            "mode": mode,
+            "chat_id": getattr(chat, "id", user_id),
+            "thread_id": thread_id,
+            "level": level,
+            "started_at": time.time(),
+            "used": {},
+            "completed_by_level": {},
+            "skipped": 0,
+            "last_task_id": None,
+            "last_task_level": None,
+            "last_task_message_id": None,
+        }
+        patience_sessions[user_id] = session
+        state.save()
+        try:
+            await query.edit_message_text(
+                f"🎯 Уровень <b>{level}</b>. Сессия начата!", parse_mode=ParseMode.HTML
+            )
+        except TelegramError:
+            pass
+        await send_next_patience_task(context, session)
+        return
+
+    if action in ("next", "skip", "finish"):
+        session = _session_for_query(query)
+        if session is None:
+            await query.answer(
+                "У вас нет активной сессии в этом чате (или она уже завершена).",
+                show_alert=True,
+            )
+            return
+        await query.answer()
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except TelegramError:
+            pass
+
+        if action == "finish":
+            patience_sessions.pop(user_id, None)
+            state.save()
+            await finish_patience_session(context, user_id, session)
+            return
+
+        if action == "next":
+            lvl_key = str(session.get("last_task_level") or session.get("level", 1))
+            completed = session.setdefault("completed_by_level", {})
+            completed[lvl_key] = int(completed.get(lvl_key, 0)) + 1
+        else:
+            session["skipped"] = int(session.get("skipped", 0)) + 1
+        state.save()
+        await send_next_patience_task(context, session)
+        return
+
+    await query.answer()
+
+
+async def handle_group_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Реакція в чаті: лише в темі TOPIC_ID_PATIENCE на «потерпеть» та +уровень/-уровень."""
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not user or not message.text:
+        return
+    chat = message.chat
+    if getattr(chat, "type", None) == "private":
+        return
+    if TOPIC_ID_PATIENCE is None:
+        return
+    thread_id = getattr(message, "message_thread_id", None)
+    if thread_id != TOPIC_ID_PATIENCE:
+        return
+
+    text = message.text.strip().lower()
+    bot_username = (context.bot.username or "").lower()
+    is_wait = bool(re.fullmatch(r"потерпеть[!?.]*", text))
+    if bot_username:
+        is_wait = is_wait or bool(
+            re.fullmatch(rf"@{re.escape(bot_username)}\s+потерпеть[!?.]*", text)
+        )
+    if is_wait:
+        await context.bot.send_message(
+            chat_id=chat.id,
+            message_thread_id=thread_id,
+            text=patience_menu_text(),
+            parse_mode=ParseMode.HTML,
+            reply_markup=patience_menu_keyboard(),
+        )
+        return
+
+    if text in ("+уровень", "-уровень"):
+        await process_level_command(
+            context, user, message, 1 if text == "+уровень" else -1, "chat"
+        )
+
+
+def admin_tasks_menu_text() -> str:
+    return (
+        "🎯 <b>Задания для «Потерпеть»</b>\n\n"
+        f"Всего заданий: <b>{len(tasks)}</b>\n"
+        f"Уровни сложности: <b>{MIN_TASK_LEVEL}–{MAX_TASK_LEVEL}</b>\n"
+        "Каталог: «📚 Каталог заданий» в теме "
+        f"<code>TOPIC_ID_TASKS</code> = <code>{TOPIC_ID_TASKS}</code>."
+    )
+
+
+def admin_tasks_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("➕ Добавить задание", callback_data="admin:task_add")],
+            [InlineKeyboardButton("📋 Список заданий", callback_data="admin:task_list")],
+            [InlineKeyboardButton("🗑 Удалить задание", callback_data="admin:task_delete")],
+        ]
+    )
+
+
+def admin_achievements_menu_text() -> str:
+    return (
+        "🏆 <b>Достижения</b>\n\n"
+        f"Всего достижений: <b>{len(achievements)}</b>\n"
+        "Автоматические условия: время терпения, количество заданий, серия дней. "
+        "Также можно выдавать достижения вручную."
+    )
+
+
+def admin_achievements_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("➕ Добавить достижение", callback_data="admin:ach_add")],
+            [InlineKeyboardButton("📋 Список достижений", callback_data="admin:ach_list")],
+            [InlineKeyboardButton("🎁 Выдать достижение", callback_data="admin:ach_grant")],
+            [InlineKeyboardButton("🗑 Удалить достижение", callback_data="admin:ach_delete")],
+        ]
+    )
+
+
+def tasks_list_text() -> str:
+    items = sorted_tasks()
+    if not items:
+        return "🎯 Заданий пока нет."
+    lines = [f"🎯 <b>Задания</b> (всего {len(items)}):", ""]
+    for idx, task in enumerate(items, start=1):
+        text = " ".join(str(task.get("text", "")).split())
+        if len(text) > 100:
+            text = text[:100] + "…"
+        cat = "✅" if task.get("catalog_message_id") else "—"
+        lines.append(
+            f"{idx}. <b>[Уровень {int(task.get('level', 1))}]</b> {html.escape(text)} "
+            f"<i>(каталог: {cat})</i>"
+        )
+    return "\n".join(lines)
+
+
+def achievements_list_text() -> str:
+    items = sorted_achievements()
+    if not items:
+        return "🏆 Достижений пока нет."
+    lines = [f"🏆 <b>Достижения</b> (всего {len(items)}):", ""]
+    for idx, ach in enumerate(items, start=1):
+        lines.append(
+            f"{idx}. <b>{html.escape(str(ach.get('name', '')))}</b> — "
+            f"{html.escape(str(ach.get('description', '')))} "
+            f"<i>({html.escape(achievement_condition_text(ach))})</i>"
+        )
+    return "\n".join(lines)
+
+
+async def publish_task_to_catalog(
+    context: ContextTypes.DEFAULT_TYPE, task: dict
+) -> tuple[bool, str | None]:
+    if CHAT_ID is None or TOPIC_ID_TASKS is None:
+        return False, "не настроены CHAT_ID и/или TOPIC_ID_TASKS"
+    try:
+        msg = await context.bot.send_message(
+            chat_id=CHAT_ID,
+            message_thread_id=TOPIC_ID_TASKS,
+            text=f"{int(task.get('level', 1))}. {task.get('text', '')}",
+            disable_web_page_preview=True,
+        )
+    except TelegramError as exc:
+        logger.warning("Не вдалося опублікувати завдання в каталог: %s", exc)
+        return False, str(exc)
+    task["catalog_message_id"] = getattr(msg, "message_id", None)
+    return True, None
+
+
+async def remove_task_catalog_message(
+    context: ContextTypes.DEFAULT_TYPE, task: dict
+) -> None:
+    message_id = task.get("catalog_message_id")
+    if not message_id or CHAT_ID is None or TOPIC_ID_TASKS is None:
+        return
+    try:
+        await context.bot.delete_message(chat_id=CHAT_ID, message_id=int(message_id))
+    except TelegramError as exc:
+        logger.warning("Не вдалося видалити повідомлення каталогу: %s", exc)
+
+
+def save_new_achievement(flow: dict) -> dict:
+    achievement_id = uuid.uuid4().hex[:10]
+    ach = {
+        "id": achievement_id,
+        "name": flow.get("name", "").strip(),
+        "description": flow.get("description", "").strip(),
+        "condition_type": flow.get("condition_type", "manual"),
+        "threshold": int(flow.get("threshold") or 0),
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    achievements[achievement_id] = ach
+    state.save()
+    return ach
+
+
+def resolve_grant_user(raw: str) -> int | None:
+    raw = raw.strip()
+    if re.fullmatch(r"\d{5,}", raw):
+        return int(raw)
+    match = re.fullmatch(r"@?([A-Za-z][A-Za-z0-9_]{3,31})", raw)
+    if match:
+        uid, _, _ = find_known_user_by_username(match.group(1))
+        return uid
+    return None
+
+
+async def handle_admin_callback(
+    query, action: str, payload: str, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    admin_id = query.from_user.id
+    msg = query.message
+
+    async def reply(text: str, **kwargs):
+        if parse := kwargs.pop("parse_mode", None):
+            kwargs["parse_mode"] = parse
+        return await msg.reply_text(text, **kwargs)
+
+    if action == "flow_cancel":
+        admin_flows.pop(admin_id, None)
+        await query.answer("Отменено.")
+        try:
+            await query.edit_message_text("❌ Действие отменено.")
+        except TelegramError:
+            pass
+        return
+
+    if action == "tasks_menu":
+        await query.answer()
+        await reply(
+            admin_tasks_menu_text(),
+            parse_mode=ParseMode.HTML,
+            reply_markup=admin_tasks_menu_keyboard(),
+        )
+        return
+
+    if action == "ach_menu":
+        await query.answer()
+        await reply(
+            admin_achievements_menu_text(),
+            parse_mode=ParseMode.HTML,
+            reply_markup=admin_achievements_menu_keyboard(),
+        )
+        return
+
+    if action == "task_list":
+        await query.answer()
+        await reply(tasks_list_text(), parse_mode=ParseMode.HTML)
+        return
+
+    if action == "task_add":
+        await query.answer()
+        admin_flows[admin_id] = {"type": "task_add", "step": "text"}
+        await reply(
+            "✏️ Отправьте текст нового задания одним сообщением (до 3000 символов).\n"
+            "Чтобы отменить — /cancel.",
+        )
+        return
+
+    if action == "task_delete":
+        if not tasks:
+            await query.answer("Заданий нет.", show_alert=True)
+            return
+        await query.answer()
+        admin_flows[admin_id] = {"type": "task_delete", "step": "index"}
+        await reply(
+            tasks_list_text() + "\n\nОтправьте номер задания для удаления (или /cancel).",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if action == "task_level":
+        flow = admin_flows.get(admin_id)
+        if not flow or flow.get("type") != "task_add" or flow.get("step") != "level":
+            await query.answer("Сессия добавления устарела. Начните заново.", show_alert=True)
+            return
+        try:
+            level = int(payload)
+        except (TypeError, ValueError):
+            level = 0
+        if level < MIN_TASK_LEVEL or level > MAX_TASK_LEVEL:
+            await query.answer("Некорректный уровень.", show_alert=True)
+            return
+        task_id = uuid.uuid4().hex[:10]
+        task = {
+            "id": task_id,
+            "text": flow.get("text", "").strip(),
+            "level": level,
+            "catalog_message_id": None,
+            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        tasks[task_id] = task
+        state.save()
+        admin_flows.pop(admin_id, None)
+        await query.answer("Задание сохранено.")
+        try:
+            await query.edit_message_text(f"✅ Уровень выбран: {level}. Задание сохранено.")
+        except TelegramError:
+            pass
+        ok, error = await publish_task_to_catalog(context, task)
+        if ok:
+            state.save()
+            await reply(
+                f"✅ Задание добавлено (уровень {level}) и опубликовано в каталоге."
+            )
+        else:
+            await reply(
+                "⚠️ Задание сохранено, но не опубликовано в каталоге: "
+                f"<code>{html.escape(str(error))}</code>.\n"
+                "Проверьте CHAT_ID и TOPIC_ID_TASKS.",
+                parse_mode=ParseMode.HTML,
+            )
+        return
+
+    if action == "ach_list":
+        await query.answer()
+        await reply(achievements_list_text(), parse_mode=ParseMode.HTML)
+        return
+
+    if action == "ach_add":
+        await query.answer()
+        admin_flows[admin_id] = {"type": "ach_add", "step": "name"}
+        await reply(
+            "🏆 Введите название достижения одним сообщением (до 100 символов).\n"
+            "Чтобы отменить — /cancel."
+        )
+        return
+
+    if action == "ach_type":
+        flow = admin_flows.get(admin_id)
+        if not flow or flow.get("type") != "ach_add" or flow.get("step") != "type":
+            await query.answer("Сессия добавления устарела. Начните заново.", show_alert=True)
+            return
+        if payload not in ACHIEVEMENT_TYPE_LABELS:
+            await query.answer("Некорректный тип.", show_alert=True)
+            return
+        flow["condition_type"] = payload
+        if payload == "manual":
+            ach = save_new_achievement(flow)
+            admin_flows.pop(admin_id, None)
+            await query.answer("Достижение сохранено.")
+            try:
+                await query.edit_message_text(
+                    f"✅ Достижение «{ach['name']}» сохранено (выдаётся вручную)."
+                )
+            except TelegramError:
+                pass
+            await reply("✅ Достижение добавлено.")
+            return
+        flow["step"] = "threshold"
+        await query.answer()
+        unit = {
+            "time": "минутах (например, 60)",
+            "tasks": "количестве выполненных заданий (например, 10)",
+            "streak": "днях подряд (например, 3)",
+        }[payload]
+        try:
+            await query.edit_message_text(
+                f"Введите порог в {unit}. Отправьте одно число."
+            )
+        except TelegramError:
+            await reply(f"Введите порог в {unit}. Отправьте одно число.")
+        return
+
+    if action == "ach_delete":
+        if not achievements:
+            await query.answer("Достижений нет.", show_alert=True)
+            return
+        await query.answer()
+        admin_flows[admin_id] = {"type": "ach_delete", "step": "index"}
+        await reply(
+            achievements_list_text()
+            + "\n\nОтправьте номер достижения для удаления (или /cancel).",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if action == "ach_grant":
+        if not achievements:
+            await query.answer("Достижений нет.", show_alert=True)
+            return
+        await query.answer()
+        admin_flows[admin_id] = {"type": "ach_grant", "step": "user"}
+        await reply(
+            "🎁 Отправьте ID или @username пользователя, которому нужно выдать достижение.\n"
+            "Чтобы отменить — /cancel."
+        )
+        return
+
+    await query.answer()
+
+
+async def handle_admin_flow_text(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, text: str
+) -> bool:
+    """Обробка текстових кроків адмін-флоу. Повертає True, якщо текст поглинуто."""
+    message = update.effective_message
+    user = update.effective_user
+    flow = admin_flows.get(user.id)
+    if not flow:
+        return False
+    typ = flow.get("type")
+    step = flow.get("step")
+    raw = text.strip()
+
+    if typ == "task_add" and step == "text":
+        if not raw:
+            await message.reply_text("❌ Текст задания не может быть пустым.")
+            return True
+        if len(raw) > 3000:
+            await message.reply_text("❌ Текст задания слишком длинный (максимум 3000 символов).")
+            return True
+        flow["text"] = raw
+        flow["step"] = "level"
+        await message.reply_text(
+            "Выберите уровень сложности задания:",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            str(lvl), callback_data=f"admin:task_level:{lvl}"
+                        )
+                        for lvl in range(MIN_TASK_LEVEL, MAX_TASK_LEVEL + 1)
+                    ],
+                    [InlineKeyboardButton("❌ Отмена", callback_data="admin:flow_cancel")],
+                ]
+            ),
+        )
+        return True
+
+    if typ == "task_delete" and step == "index":
+        items = sorted_tasks()
+        try:
+            idx = int(raw)
+            if idx < 1 or idx > len(items):
+                raise ValueError
+        except ValueError:
+            await message.reply_text(
+                f"❌ Введите номер задания от 1 до {len(items)} или /cancel."
+            )
+            return True
+        task = items[idx - 1]
+        await remove_task_catalog_message(context, task)
+        tasks.pop(task.get("id"), None)
+        admin_flows.pop(user.id, None)
+        state.save()
+        await message.reply_text(
+            f"✅ Задание №{idx} удалено (вместе с сообщением каталога, если оно было)."
+        )
+        return True
+
+    if typ == "ach_add":
+        if step == "name":
+            if not raw or len(raw) > 100:
+                await message.reply_text("❌ Название должно быть от 1 до 100 символов.")
+                return True
+            flow["name"] = raw
+            flow["step"] = "description"
+            await message.reply_text(
+                "Теперь отправьте описание достижения (до 500 символов)."
+            )
+            return True
+        if step == "description":
+            if not raw or len(raw) > 500:
+                await message.reply_text("❌ Описание должно быть от 1 до 500 символов.")
+                return True
+            flow["description"] = raw
+            flow["step"] = "type"
+            await message.reply_text(
+                "Выберите условие получения достижения:",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton(
+                                "⏱ Время терпения", callback_data="admin:ach_type:time"
+                            )
+                        ],
+                        [
+                            InlineKeyboardButton(
+                                "✅ Кол-во заданий", callback_data="admin:ach_type:tasks"
+                            ),
+                            InlineKeyboardButton(
+                                "🔥 Серия дней", callback_data="admin:ach_type:streak"
+                            ),
+                        ],
+                        [
+                            InlineKeyboardButton(
+                                "🎁 Вручную", callback_data="admin:ach_type:manual"
+                            )
+                        ],
+                        [InlineKeyboardButton("❌ Отмена", callback_data="admin:flow_cancel")],
+                    ]
+                ),
+            )
+            return True
+        if step == "threshold":
+            try:
+                threshold = int(raw)
+                if threshold <= 0:
+                    raise ValueError
+            except ValueError:
+                await message.reply_text("❌ Введите положительное целое число или /cancel.")
+                return True
+            flow["threshold"] = threshold
+            ach = save_new_achievement(flow)
+            admin_flows.pop(user.id, None)
+            await message.reply_text(
+                f"✅ Достижение «{ach['name']}» добавлено "
+                f"({achievement_condition_text(ach)})."
+            )
+            return True
+
+    if typ == "ach_delete" and step == "index":
+        items = sorted_achievements()
+        try:
+            idx = int(raw)
+            if idx < 1 or idx > len(items):
+                raise ValueError
+        except ValueError:
+            await message.reply_text(
+                f"❌ Введите номер достижения от 1 до {len(items)} или /cancel."
+            )
+            return True
+        ach = items[idx - 1]
+        aid = ach.get("id")
+        achievements.pop(aid, None)
+        for earned in user_achievements.values():
+            if isinstance(earned, dict):
+                earned.pop(aid, None)
+        admin_flows.pop(user.id, None)
+        state.save()
+        await message.reply_text(f"✅ Достижение №{idx} удалено.")
+        return True
+
+    if typ == "ach_grant":
+        if step == "user":
+            target = resolve_grant_user(raw)
+            if target is None:
+                await message.reply_text(
+                    "❌ Не удалось определить пользователя. Отправьте числовой ID "
+                    "или @username (пользователь должен быть известен боту) либо /cancel."
+                )
+                return True
+            flow["target_user_id"] = int(target)
+            flow["step"] = "ach"
+            await message.reply_text(
+                achievements_list_text()
+                + "\n\nОтправьте номер достижения для выдачи (или /cancel).",
+                parse_mode=ParseMode.HTML,
+            )
+            return True
+        if step == "ach":
+            items = sorted_achievements()
+            try:
+                idx = int(raw)
+                if idx < 1 or idx > len(items):
+                    raise ValueError
+            except ValueError:
+                await message.reply_text(
+                    f"❌ Введите номер достижения от 1 до {len(items)} или /cancel."
+                )
+                return True
+            ach = items[idx - 1]
+            target = int(flow.get("target_user_id", 0))
+            earned = user_achievements.setdefault(str(target), {})
+            if ach.get("id") in earned:
+                admin_flows.pop(user.id, None)
+                await message.reply_text(
+                    f"ℹ️ У пользователя уже есть достижение «{ach['name']}»."
+                )
+                return True
+            earned[ach["id"]] = {
+                "earned_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "source": "manual",
+            }
+            admin_flows.pop(user.id, None)
+            state.save()
+            await message.reply_text(
+                f"✅ Достижение «{ach['name']}» выдано пользователю {target}."
+            )
+            try:
+                await context.bot.send_message(
+                    chat_id=target,
+                    text=(
+                        "🏆 Вам выдано достижение: "
+                        f"<b>{html.escape(str(ach['name']))}</b> — "
+                        f"{html.escape(str(ach.get('description', '')))}"
+                    ),
+                    parse_mode=ParseMode.HTML,
+                )
+            except TelegramError:
+                pass
+            return True
+
+    await message.reply_text(
+        "Пожалуйста, завершите текущее действие кнопками выше или нажмите /cancel."
+    )
+    return True
+
+
 async def handle_settings_action(query, action: str, context) -> None:
     admin_id = query.from_user.id
 
@@ -2056,14 +3309,34 @@ async def handle_settings_action(query, action: str, context) -> None:
             if TOPIC_ID_STORIES is not None
             else "❌ не настроена (TOPIC_ID_STORIES)"
         )
+        crosspost_line = (
+            f"✅ <code>{html.escape(str(CROSSPOST_CHANNEL_ID))}</code>"
+            if CROSSPOST_CHANNEL_ID
+            else "❌ не настроен (CROSSPOST_CHANNEL_ID)"
+        )
+        topic_tasks = (
+            f"✅ <code>{TOPIC_ID_TASKS}</code>"
+            if TOPIC_ID_TASKS is not None
+            else "❌ не настроена (TOPIC_ID_TASKS)"
+        )
+        topic_patience = (
+            f"✅ <code>{TOPIC_ID_PATIENCE}</code>"
+            if TOPIC_ID_PATIENCE is not None
+            else "❌ не настроена (TOPIC_ID_PATIENCE)"
+        )
         await query.message.reply_text(
             "📊 <b>Статус бота</b>\n\n"
             f"Чат для публикаций: {chat_line}\n"
+            f"Канал для дублирования: {crosspost_line}\n"
             f"Тема медиа: {topic_media}\n"
             f"Тема историй: {topic_stories}\n"
+            f"Тема каталога заданий: {topic_tasks}\n"
+            f"Тема «потерпеть»: {topic_patience}\n"
             f"Заявок на вступление в очереди: {pending_joins}\n"
             f"Предложений на модерации: {pending_media_count}\n"
             f"Жалоб в очереди: {pending_complaints_count}\n"
+            f"Заданий: {len(tasks)} | достижений: {len(achievements)} | "
+            f"активных сессий «Терпеть»: {len(patience_sessions)}\n"
             f"Администраторов: {len(ADMIN_IDS)}",
             parse_mode=ParseMode.HTML,
         )
@@ -2519,6 +3792,83 @@ async def _finish_admin_item(query, item: dict | None, message, suffix: str) -> 
     await _edit_admin_caption(query, base_caption + "\n\n" + suffix)
 
 
+async def _send_proposal_to_target(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int | str,
+    thread_id: int | None,
+    content_type: str,
+    full_text: str,
+    file_input: str | None,
+    sig_line: str | None,
+    sig_caption: str | None,
+) -> list[tuple[int | str, int]]:
+    """Надіслати контент в одну ціль (канал або чат/тему). Повертає список (chat_id, message_id)."""
+    published: list[tuple[int | str, int]] = []
+    if content_type == "text":
+        for chunk in split_text(full_text):
+            msg = await context.bot.send_message(
+                chat_id=chat_id,
+                message_thread_id=thread_id,
+                text=chunk,
+                disable_web_page_preview=True,
+            )
+            published.append((chat_id, msg.message_id))
+        return published
+
+    if not file_input:
+        raise TelegramError("Файл предложения не найден")
+
+    if content_type == "video_note":
+        # Bot API не підтримує has_spoiler для video_note, тому для спойлера
+        # публікуємо кружок як звичайне відео (формат змінюється, спойлер працює).
+        msg = await send_media(
+            context.bot,
+            chat_id,
+            "video",
+            file_input,
+            caption=None,
+            reply_markup=None,
+            message_thread_id=thread_id,
+            has_spoiler=True,
+        )
+        published.append((chat_id, msg.message_id))
+        if sig_line:
+            msg2 = await context.bot.send_message(
+                chat_id=chat_id,
+                message_thread_id=thread_id,
+                text=sig_line,
+                reply_to_message_id=msg.message_id,
+                allow_sending_without_reply=True,
+            )
+            published.append((chat_id, msg2.message_id))
+        return published
+
+    msg = await send_media(
+        context.bot,
+        chat_id,
+        content_type,
+        file_input,
+        caption=sig_caption,
+        reply_markup=None,
+        message_thread_id=thread_id,
+        has_spoiler=True,
+    )
+    published.append((chat_id, msg.message_id))
+    return published
+
+
+async def _rollback_published(
+    context: ContextTypes.DEFAULT_TYPE, published: list[tuple[int | str, int]]
+) -> None:
+    for chat_id, message_id in reversed(published):
+        try:
+            await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
+        except TelegramError as exc:
+            logger.warning(
+                "Не вдалося відкотити повідомлення %s:%s: %s", chat_id, message_id, exc
+            )
+
+
 async def handle_media_action(
     query, action: str, payload: str, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
@@ -2600,6 +3950,16 @@ async def handle_media_action(
             )
             return
 
+        if not CROSSPOST_CHANNEL_ID:
+            await notify_admins(
+                context,
+                "❌ <b>CROSSPOST_CHANNEL_ID не настроен.</b>\n\n"
+                "Добавьте переменную среды <code>CROSSPOST_CHANNEL_ID</code> с ID канала/группы "
+                "для дублирования публикаций и нажмите «Опубликовать» ещё раз. "
+                "Публикация отменена, ничего не отправлено.",
+            )
+            return
+
         category = item.get("category", "media") if item else "media"
         topic_id = target_topic_id(category)
         if topic_id is None:
@@ -2637,86 +3997,82 @@ async def handle_media_action(
         if item is not None:
             item["status"] = "processing"
 
+        # Готуємо контент (текст або файл) один раз для обох цілей.
+        file_input: str | None = None
+        full_text = ""
+        if content_type == "text":
+            full_text = "\n".join(text_parts)
+            if sig_line:
+                full_text = full_text + "\n\n" + sig_line
+        else:
+            local_path = item.get("path") if item else None
+            if local_path and Path(local_path).is_file():
+                file_input = local_path
+            elif item and item.get("file_id"):
+                file_input = item.get("file_id")
+            elif content_type == "photo" and photo_sizes:
+                file_input = photo_sizes[-1].file_id
+            elif content_type == "video" and video is not None:
+                file_input = video.file_id
+            elif content_type == "video_note" and video_note_obj is not None:
+                file_input = video_note_obj.file_id
+
+        published: list[tuple[int | str, int]] = []
         try:
-            if content_type == "text":
-                full_text = "\n".join(text_parts)
-                if not full_text.strip():
-                    raise TelegramError("Текст предложения пуст")
-                if sig_line:
-                    full_text = full_text + "\n\n" + sig_line
-                for chunk in split_text(full_text):
-                    await context.bot.send_message(
-                        chat_id=CHAT_ID,
-                        message_thread_id=topic_id,
-                        text=chunk,
-                        disable_web_page_preview=True,
-                    )
-                user_text = "✅ Ваше предложение опубликовано в чате"
-                user_text += " с подписью." if sig_line else " анонимно, от имени бота."
-            else:
-                file_input: str | None = None
-                local_path = item.get("path") if item else None
-                if local_path and Path(local_path).is_file():
-                    file_input = local_path
-                elif item and item.get("file_id"):
-                    file_input = item.get("file_id")
-                elif content_type == "photo" and photo_sizes:
-                    file_input = photo_sizes[-1].file_id
-                elif content_type == "video" and video is not None:
-                    file_input = video.file_id
-                elif content_type == "video_note" and video_note_obj is not None:
-                    file_input = video_note_obj.file_id
+            if content_type == "text" and not full_text.strip():
+                raise TelegramError("Текст предложения пуст")
+            if content_type != "text" and (not content_type or not file_input):
+                raise TelegramError("Файл предложения не найден")
 
-                if content_type == "photo" and not photo_sizes and item is None:
-                    file_input = None
-
-                if not content_type or not file_input:
-                    raise TelegramError("Файл предложения не найден")
-
-                if content_type == "video_note":
-                    published = await send_media(
-                        context.bot,
-                        CHAT_ID,
-                        "video_note",
-                        file_input,
-                        caption=None,
-                        reply_markup=None,
-                        message_thread_id=topic_id,
-                    )
-                    if sig_line:
-                        # Подпись к кружку — отдельным сообщением-ответом на кружок.
-                        await context.bot.send_message(
-                            chat_id=CHAT_ID,
-                            message_thread_id=topic_id,
-                            text=sig_line,
-                            reply_to_message_id=published.message_id,
-                            allow_sending_without_reply=True,
-                        )
-                else:
-                    await send_media(
-                        context.bot,
-                        CHAT_ID,
-                        content_type,
-                        file_input,
-                        caption=sig_caption,
-                        reply_markup=None,
-                        message_thread_id=topic_id,
-                    )
-                user_text = "✅ Ваш материал опубликован в чате"
-                user_text += " с подписью." if sig_line else " анонимно, от имени бота."
+            # Спочатку канал (без тем), потім чат/тему. Спойлер — лише для медіа.
+            # Якщо будь-який крок не вдався — видаляємо все вже опубліковане,
+            # щоб не було дублювання і часткової публікації.
+            published.extend(
+                await _send_proposal_to_target(
+                    context,
+                    CROSSPOST_CHANNEL_ID,
+                    None,
+                    content_type,
+                    full_text,
+                    file_input,
+                    sig_line,
+                    sig_caption,
+                )
+            )
+            published.extend(
+                await _send_proposal_to_target(
+                    context,
+                    CHAT_ID,
+                    topic_id,
+                    content_type,
+                    full_text,
+                    file_input,
+                    sig_line,
+                    sig_caption,
+                )
+            )
         except TelegramError as exc:
             logger.error("Не вдалося опублікувати пропозицію %s: %s", key, exc)
+            await _rollback_published(context, published)
             if item is not None:
                 item["status"] = "pending"
             await notify_admins(
                 context,
-                "❌ Не удалось опубликовать предложение в чате:\n"
-                f"<code>{html.escape(str(exc))}</code>\n\n"
-                "Проверьте, что бот является администратором чата с правом публикации, "
-                "а также что темы <code>TOPIC_ID_MEDIA</code>/<code>TOPIC_ID_STORIES</code> "
-                "указаны верно. Затем нажмите «Опубликовать» ещё раз.",
+                "❌ <b>Не удалось опубликовать предложение. Публикация отменена, "
+                "ничего не отправлено.</b>\n\n"
+                f"Ошибка: <code>{html.escape(str(exc))}</code>\n\n"
+                "Проверьте: <code>CHAT_ID</code>, <code>CROSSPOST_CHANNEL_ID</code>, "
+                "темы <code>TOPIC_ID_MEDIA</code>/<code>TOPIC_ID_STORIES</code> "
+                "и права бота (администратор с правом публикации в чате и канале). "
+                "Затем нажмите «Опубликовать» ещё раз.",
             )
             return
+
+        if content_type == "text":
+            user_text = "✅ Ваше предложение опубликовано в чате и канале"
+        else:
+            user_text = "✅ Ваш материал опубликован в чате и канале"
+        user_text += " с подписью." if sig_line else " анонимно, от имени бота."
 
         media_processed.add(key)
         if item is not None:
@@ -2848,19 +4204,48 @@ async def _diagnose_chat_target(bot) -> None:
                 getattr(chat, "title", None),
                 chat.id,
             )
+            warnings: list[str] = []
             missing_topics = []
             if TOPIC_ID_MEDIA is None:
                 missing_topics.append("TOPIC_ID_MEDIA (тема «Медиа»)")
             if TOPIC_ID_STORIES is None:
                 missing_topics.append("TOPIC_ID_STORIES (тема «Истории»)")
+            if TOPIC_ID_TASKS is None:
+                missing_topics.append("TOPIC_ID_TASKS (тема «Каталог заданий»)")
+            if TOPIC_ID_PATIENCE is None:
+                missing_topics.append("TOPIC_ID_PATIENCE (тема для слова «потерпеть»)")
             if missing_topics:
-                warning = (
-                    "⚠️ <b>Не настроены темы для публикаций.</b>\n\n"
-                    + "\n".join(f"• <code>{html.escape(x.split(' ')[0])}</code> — {html.escape(x.split(' ', 1)[1])}" for x in missing_topics)
-                    + "\n\nДобавьте ID тем (thread) форума в переменные среды Render "
-                    "и перезапустите бота. Без них кнопка «Опубликовать» для соответствующей "
-                    "категории не сработает."
+                warnings.append(
+                    "⚠️ <b>Не настроены темы форума.</b>\n\n"
+                    + "\n".join(
+                        f"• <code>{html.escape(x.split(' ')[0])}</code> — {html.escape(x.split(' ', 1)[1])}"
+                        for x in missing_topics
+                    )
+                    + "\n\nДобавьте ID тем (thread) в переменные среды Render и перезапустите бота."
                 )
+            if not CROSSPOST_CHANNEL_ID:
+                warnings.append(
+                    "⚠️ <b>CROSSPOST_CHANNEL_ID не настроен.</b>\n\n"
+                    "Добавьте ID канала/группы для дублирования публикаций. "
+                    "Без него кнопка «Опубликовать» не будет публиковать предложения."
+                )
+            else:
+                try:
+                    channel = await bot.get_chat(CROSSPOST_CHANNEL_ID)
+                    logger.info(
+                        "Канал для дублирования доступен: %s (ID %s)",
+                        getattr(channel, "title", None),
+                        channel.id,
+                    )
+                except TelegramError as exc:
+                    logger.error("Канал для дублирования %r недоступен: %s", CROSSPOST_CHANNEL_ID, exc)
+                    warnings.append(
+                        "⚠️ <b>Канал для дублирования недоступен.</b>\n\n"
+                        f"Значение: <code>{html.escape(str(CROSSPOST_CHANNEL_ID))}</code>\n"
+                        f"Ошибка: <code>{html.escape(str(exc))}</code>\n\n"
+                        "Проверьте <code>CROSSPOST_CHANNEL_ID</code> и права бота в канале."
+                    )
+            for warning in warnings:
                 for admin_id in sorted(ADMIN_IDS):
                     try:
                         await bot.send_message(
@@ -2985,6 +4370,9 @@ def main() -> None:
         MessageHandler(
             filters.PHOTO | filters.VIDEO | filters.VIDEO_NOTE, handle_media_input
         )
+    )
+    application.add_handler(
+        MessageHandler(filters.TEXT & filters.ChatType.GROUPS, handle_group_text)
     )
     application.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
