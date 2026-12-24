@@ -1226,7 +1226,25 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 ]
             ]
         )
-        sent = await notify_admins(context, admin_text, reply_markup=keyboard)
+        sent = 0
+        admin_message_keys: list[str] = []
+        for admin_id in sorted(ADMIN_IDS):
+            try:
+                sent_msg = await context.bot.send_message(
+                    chat_id=admin_id,
+                    text=admin_text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=keyboard,
+                )
+                admin_message_keys.append(f"{admin_id}:{sent_msg.message_id}")
+                sent += 1
+            except TelegramError as exc:
+                logger.warning(
+                    "Не вдалося надіслати заявку адміністратору %s: %s", admin_id, exc
+                )
+        join_requests[request_id]["admin_message_keys"] = admin_message_keys
+        user_join_request[user.id] = request_id
+        state.save()
         if sent == 0:
             logger.error("Не вдалося надіслати заявку %s жодному адміністратору", request_id)
         return
@@ -1247,6 +1265,7 @@ async def _finalize_proposal(context: ContextTypes.DEFAULT_TYPE, user, draft: di
         "text" if draft.get("text_parts") else "photo"
     )
     item = {
+        "id": uuid.uuid4().hex[:12],
         "user_id": user.id,
         "username": user.username,
         "label": user_label(user.username, user.full_name),
@@ -3247,44 +3266,101 @@ async def handle_settings_action(query, action: str, context) -> None:
         return
 
     if action == "pending":
-        pending = [r for r in join_requests.values() if r.get("status") == "pending"]
-        lines = ["📋 <b>Текущие заявки на вступление</b>", ""]
-        if not pending:
-            lines.append("Заявок на вступление нет.")
-        else:
-            lines.append(f"Всего заявок: <b>{len(pending)}</b>\n")
-            for index, request in enumerate(pending[:30], start=1):
-                label = request.get("label") or f"ID <code>{request.get('user_id', '?')}</code>"
-                reply_text = (request.get("reply_text") or "").strip().replace("\n", " ")
-                if len(reply_text) > 150:
-                    reply_text = reply_text[:150] + "…"
-                lines.append(
-                    f"{index}. {label} — ID <code>{request.get('user_id', '?')}</code>\n"
-                    f"   Ответ: <i>{html.escape(reply_text)}</i>"
-                )
-            if len(pending) > 30:
-                lines.append(f"\n…и ещё {len(pending) - 30} заявок.")
-        pending_media_count = sum(
-            1 for m in pending_media.values() if m.get("status") == "pending"
-        )
-        pending_complaints_count = sum(
-            1 for c in complaints.values() if c.get("status") == "pending"
-        )
-        lines += [
-            "",
-            f"Предложений на модерации: <b>{pending_media_count}</b>",
-            f"Жалоб на рассмотрении: <b>{pending_complaints_count}</b>",
-            "Решение по заявке принимается кнопками «Одобрить / Отклонить» "
-            "в сообщении с заявкой.",
+        chat_id = query.message.chat.id
+        pending_joins = [
+            r for r in join_requests.values() if r.get("status") == "pending"
         ]
-        await query.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        proposals = pending_proposals_unique()
+        pending_complaints = [
+            (cid, c) for cid, c in complaints.items() if c.get("status") == "pending"
+        ]
+        total = len(pending_joins) + len(proposals) + len(pending_complaints)
+        overview = (
+            "📋 <b>Текущие заявки</b>\n\n"
+            f"Заявок на вступление: <b>{len(pending_joins)}</b>\n"
+            f"Предложений на модерации: <b>{len(proposals)}</b>\n"
+            f"Жалоб на рассмотрении: <b>{len(pending_complaints)}</b>\n\n"
+        )
+        if total == 0:
+            overview += "Активных заявок, предложений и жалоб нет."
+            await query.message.reply_text(overview, parse_mode=ParseMode.HTML)
+            return
+        overview += (
+            "Ниже — отдельные карточки с кнопками действий. "
+            "Можно нажимать кнопки прямо под карточкой, не разыскивая старые сообщения."
+        )
+        await query.message.reply_text(overview, parse_mode=ParseMode.HTML)
+
+        # --- Заявки на вступление ---
+        for request in pending_joins[:30]:
+            user_id = request.get("user_id", "?")
+            text = (
+                "🔐 <b>Новая заявка на вступление</b>\n\n"
+                f"Пользователь: {request.get('label', '—')}\n"
+                f"ID: <code>{user_id}</code>"
+            )
+            reply_text = (request.get("reply_text") or "").strip()
+            if reply_text:
+                text += (
+                    "\n\nОтвет на приветственное сообщение:\n"
+                    f"<i>{html.escape(reply_text[:1500])}</i>"
+                )
+            keyboard = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "✅ Одобрить", callback_data=f"join:approve:{user_id}"
+                        ),
+                        InlineKeyboardButton(
+                            "❌ Отклонить", callback_data=f"join:reject:{user_id}"
+                        ),
+                    ]
+                ]
+            )
+            card = await context.bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+            request.setdefault("admin_message_keys", []).append(
+                f"{chat_id}:{card.message_id}"
+            )
+        if len(pending_joins) > 30:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=f"…и ещё {len(pending_joins) - 30} заявок на вступление.",
+            )
+
+        # --- Предложения (медиа/истории) ---
+        for _, item in proposals[:25]:
+            _prepare_proposal_for_view(item)
+            await _send_proposal_card(context, chat_id, item)
+        if len(proposals) > 25:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=f"…и ещё {len(proposals) - 25} предложений на модерации.",
+            )
+
+        # --- Жалобы ---
+        for complaint_id, item in pending_complaints[:25]:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=complaint_admin_text(item),
+                parse_mode=ParseMode.HTML,
+                reply_markup=complaint_admin_keyboard(complaint_id, item),
+            )
+        if len(pending_complaints) > 25:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=f"…и ещё {len(pending_complaints) - 25} жалоб.",
+            )
+        state.save()
         return
 
     if action == "status":
         pending_joins = sum(1 for r in join_requests.values() if r["status"] == "pending")
-        pending_media_count = sum(
-            1 for m in pending_media.values() if m["status"] == "pending"
-        )
+        pending_media_count = len(pending_proposals_unique())
         pending_complaints_count = sum(
             1 for c in complaints.values() if c.get("status") == "pending"
         )
@@ -3458,6 +3534,13 @@ async def handle_join_action(
         await query.answer("Некорректные данные заявки.", show_alert=True)
         return
 
+    if request is None and any(
+        r.get("user_id") == user_id and r.get("status") in ("approved", "rejected")
+        for r in join_requests.values()
+    ):
+        await query.answer("Заявка уже обработана.", show_alert=True)
+        return
+
     await query.answer()
     if action == "approve":
         pending_rejections.pop(query.from_user.id, None)
@@ -3600,7 +3683,11 @@ async def handle_join_action(
             status += " (пользователь удалён из чёрного списка)"
         if not user_notified:
             status += " — ссылка пользователю не доставлена"
-        await _edit_admin_text(query, base_text + "\n\n" + status)
+        final_text = base_text + "\n\n" + status
+        await _edit_admin_text(query, final_text)
+        await _sync_join_admin_messages(
+            context, request, final_text, exclude_ids=_query_ids_set(query)
+        )
     finally:
         join_in_progress.discard(key)
         state.save()
@@ -3667,7 +3754,7 @@ async def _begin_rejection_prompt(query, context: ContextTypes.DEFAULT_TYPE, pen
             chat_id=admin_id,
             text=(
                 "✍️ Отправьте причину отклонения одним сообщением "
-                f"(до {MAX_REJECT_REASON_LENGTH} символов).\\n"
+                f"(до {MAX_REJECT_REASON_LENGTH} символов).\n"
                 "Она будет отправлена заявителю. Чтобы отменить — /cancel."
             ),
             reply_markup=InlineKeyboardMarkup(
@@ -3689,7 +3776,7 @@ async def _complete_rejection(context: ContextTypes.DEFAULT_TYPE, admin_id: int,
     chat_id = pending.get("chat_id")
     message_id = pending.get("message_id")
     safe_reason = html.escape(reason)
-    suffix = f"❌ <b>Отклонено</b>\\nПричина: <i>{safe_reason}</i>"
+    suffix = f"❌ <b>Отклонено</b>\nПричина: <i>{safe_reason}</i>"
 
     prompt_message_id = pending.get("prompt_message_id")
     if isinstance(prompt_message_id, int):
@@ -3705,15 +3792,17 @@ async def _complete_rejection(context: ContextTypes.DEFAULT_TYPE, admin_id: int,
         if key in media_processed or key in media_in_progress:
             await context.bot.send_message(chat_id=admin_id, text="Предложение уже обработано.")
             return
-        media_processed.add(key)
         item = pending_media.get(key) or pending_media.get(pending.get("payload", ""))
+        if item is not None and _proposal_group_status(item) != "pending":
+            await context.bot.send_message(chat_id=admin_id, text="Предложение уже обработано.")
+            return
+        media_processed.add(key)
         if item is not None:
-            item["status"] = "rejected"
-            item["reject_reason"] = reason
+            _mark_proposal_group(item, "rejected", reason)
             remove_media_file(item.get("path"))
         if chat_id is not None and message_id is not None:
             if item is not None and item.get("admin_text"):
-                text = proposal_admin_text(item) + "\\n\\n" + suffix
+                text = proposal_admin_text(item) + "\n\n" + suffix
                 await _edit_text_by_ids(context, chat_id, message_id, text)
             else:
                 base = (
@@ -3721,10 +3810,15 @@ async def _complete_rejection(context: ContextTypes.DEFAULT_TYPE, admin_id: int,
                     or pending.get("base_caption")
                     or "📥 <b>Материал на модерацию</b>"
                 )
-                await _edit_caption_by_ids(context, chat_id, message_id, base + "\\n\\n" + suffix)
+                await _edit_caption_by_ids(context, chat_id, message_id, base + "\n\n" + suffix)
+        if item is not None:
+            exclude_ids = set()
+            if chat_id is not None and message_id is not None:
+                exclude_ids.add((chat_id, message_id))
+            await _sync_proposal_group(context, item, suffix, exclude_ids=exclude_ids)
         state.save()
         user_text = (
-            "❌ К сожалению, ваше предложение отклонено модератором.\\n\\n"
+            "❌ К сожалению, ваше предложение отклонено модератором.\n\n"
             f"Причина: {reason}"
         )
     elif kind == "join":
@@ -3751,11 +3845,16 @@ async def _complete_rejection(context: ContextTypes.DEFAULT_TYPE, admin_id: int,
             or pending.get("base_text")
             or "🔐 <b>Новая заявка на вступление</b>"
         )
+        final_text = base_text + "\n\n" + suffix
         if chat_id is not None and message_id is not None:
-            await _edit_text_by_ids(context, chat_id, message_id, base_text + "\\n\\n" + suffix)
+            await _edit_text_by_ids(context, chat_id, message_id, final_text)
+        exclude_ids = set()
+        if chat_id is not None and message_id is not None:
+            exclude_ids.add((chat_id, message_id))
+        await _sync_join_admin_messages(context, request, final_text, exclude_ids=exclude_ids)
         state.save()
         user_text = (
-            "❌ К сожалению, ваша заявка на вступление отклонена.\\n\\n"
+            "❌ К сожалению, ваша заявка на вступление отклонена.\n\n"
             f"Причина: {reason}"
         )
     else:
@@ -3765,6 +3864,261 @@ async def _complete_rejection(context: ContextTypes.DEFAULT_TYPE, admin_id: int,
         await context.bot.send_message(chat_id=user_id, text=user_text)
     except TelegramError as exc:
         logger.warning("Не вдалося повідомити користувача %s: %s", user_id, exc)
+
+
+def _proposal_signature(item: dict) -> tuple:
+    return (
+        int(item.get("user_id") or 0),
+        str(item.get("category") or ""),
+        str(item.get("format") or ""),
+        str(item.get("signature") or ""),
+        str(item.get("content_type") or item.get("media_type") or ""),
+        str(item.get("file_id") or ""),
+        tuple(item.get("text_parts") or []),
+        str(item.get("admin_text") or item.get("admin_caption") or ""),
+    )
+
+
+def _proposal_group_key(item: dict) -> tuple:
+    pid = item.get("id")
+    if pid:
+        return ("id", str(pid))
+    return ("legacy", _proposal_signature(item))
+
+
+def _proposal_group_entries(item: dict) -> list[tuple[str, dict]]:
+    gk = _proposal_group_key(item)
+    return [(k, v) for k, v in list(pending_media.items()) if _proposal_group_key(v) == gk]
+
+
+def _proposal_group_status(item: dict) -> str:
+    statuses = [v.get("status", "pending") for _, v in _proposal_group_entries(item)]
+    for status in ("approved", "rejected"):
+        if status in statuses:
+            return status
+    if "processing" in statuses:
+        return "processing"
+    if "pending" in statuses:
+        return "pending"
+    return statuses[0] if statuses else "missing"
+
+
+def pending_proposals_unique() -> list[tuple[str, dict]]:
+    """Унікальні пропозиції, що реально очікують модерації (без дублікатів копій)."""
+    seen: set[tuple] = set()
+    result: list[tuple[str, dict]] = []
+    for key, item in list(pending_media.items()):
+        gk = _proposal_group_key(item)
+        if gk in seen:
+            continue
+        seen.add(gk)
+        if _proposal_group_status(item) != "pending":
+            continue
+        result.append((key, item))
+    return result
+
+
+def _prepare_proposal_for_view(item: dict) -> None:
+    """Мігрувати старі (legacy) записи в новий формат, щоб картки працювали."""
+    if item.get("id"):
+        return
+    entries = _proposal_group_entries(item)
+    new_id = uuid.uuid4().hex[:12]
+    for _, v in entries:
+        if not v.get("id"):
+            v["id"] = new_id
+            v.setdefault("category", "media")
+            v.setdefault("format", "anon")
+            v.setdefault("signature", None)
+            v.setdefault("content_type", v.get("media_type") or "photo")
+            v.setdefault("text_parts", [])
+            v["admin_caption"] = (
+                v.get("admin_caption") or "📥 <b>Материал на модерацию</b>"
+            )
+            v["admin_text"] = proposal_admin_text(v)
+
+
+def _mark_proposal_group(item: dict, status: str, reason: str | None = None) -> None:
+    for _, v in _proposal_group_entries(item):
+        v["status"] = status
+        if reason is not None:
+            v["reject_reason"] = reason
+
+
+def _parse_chat_message_key(key: str) -> tuple[int, int] | None:
+    parts = str(key).split(":", 1)
+    if len(parts) != 2:
+        return None
+    try:
+        return int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+
+
+def _query_ids_set(query) -> set[tuple[int, int]]:
+    ids = _query_message_ids(query)
+    if ids[0] is None or ids[1] is None:
+        return set()
+    return {(ids[0], ids[1])}
+
+
+async def _sync_proposal_group(
+    context: ContextTypes.DEFAULT_TYPE,
+    item: dict,
+    suffix: str,
+    *,
+    exclude_ids: set[tuple[int, int]] | None = None,
+) -> None:
+    """Оновити всі повідомлення-картки/превʼю цієї пропозиції (прибрати кнопки, додати статус)."""
+    exclude_ids = exclude_ids or set()
+    for key, v in _proposal_group_entries(item):
+        ids = _parse_chat_message_key(key)
+        if ids is None or ids in exclude_ids:
+            continue
+        chat_id, message_id = ids
+        base_text = proposal_admin_text(v)
+        v["admin_text"] = base_text
+        text = base_text + ("\n\n" + suffix if suffix else "")
+        try:
+            await context.bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=None,
+            )
+            continue
+        except TelegramError:
+            pass
+        # Старе повідомлення-превʼю з медіа: оновлюємо caption.
+        cap = v.get("admin_caption") or "📥 <b>Материал на модерацию</b>"
+        try:
+            await context.bot.edit_message_caption(
+                chat_id=chat_id,
+                message_id=message_id,
+                caption=cap + ("\n\n" + suffix if suffix else ""),
+                parse_mode=ParseMode.HTML,
+                reply_markup=None,
+            )
+        except TelegramError:
+            try:
+                await context.bot.edit_message_reply_markup(
+                    chat_id=chat_id, message_id=message_id, reply_markup=None
+                )
+            except TelegramError:
+                pass
+
+
+async def _sync_proposal_category(context: ContextTypes.DEFAULT_TYPE, item: dict) -> None:
+    """Синхронізувати категорію та кнопки в усіх картках пропозиції."""
+    category = item.get("category", "media")
+    for key, v in _proposal_group_entries(item):
+        v["category"] = category
+        ids = _parse_chat_message_key(key)
+        if ids is None:
+            continue
+        chat_id, message_id = ids
+        base_text = proposal_admin_text(v)
+        v["admin_text"] = base_text
+        try:
+            await context.bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=base_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=proposal_admin_keyboard(v),
+            )
+        except TelegramError:
+            # старі медіа-превʼю з caption — категорію там не оновити, але кнопки лишаємо
+            pass
+
+
+async def _send_proposal_card(
+    context: ContextTypes.DEFAULT_TYPE, chat_id: int, item: dict
+) -> None:
+    """Надіслати адміністратору контент пропозиції та керуючу картку з кнопками."""
+    content_type = item.get("content_type") or item.get("media_type") or (
+        "text" if item.get("text_parts") else "photo"
+    )
+    try:
+        if content_type == "text":
+            full_text = "\n".join(item.get("text_parts") or [])
+            if full_text.strip():
+                for chunk in split_text(full_text):
+                    await context.bot.send_message(
+                        chat_id=chat_id, text=chunk, disable_web_page_preview=True
+                    )
+        else:
+            local_path = item.get("path")
+            file_input = (
+                local_path
+                if local_path and Path(local_path).is_file()
+                else item.get("file_id")
+            )
+            if file_input:
+                await send_media(
+                    context.bot,
+                    chat_id,
+                    content_type,
+                    file_input,
+                    caption=None,
+                    reply_markup=None,
+                )
+            else:
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text="⚠️ Не удалось повторно показать файл (нет file_id).",
+                )
+    except TelegramError as exc:
+        logger.warning("Не вдалося показати контент пропозиції: %s", exc)
+
+    text = proposal_admin_text(item)
+    if content_type != "text":
+        local_path = item.get("path")
+        has_file = bool(item.get("file_id")) or bool(
+            local_path and Path(local_path).is_file()
+        )
+        if not has_file:
+            text += (
+                "\n\n⚠️ <b>Это старое предложение без file_id.</b> "
+                "Опубликовать его можно кнопкой под оригинальным сообщением с медиа; "
+                "здесь доступны отклонение и смена категории."
+            )
+    card = await context.bot.send_message(
+        chat_id=chat_id,
+        text=text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=proposal_admin_keyboard(item),
+    )
+    item["admin_text"] = text
+    pending_media[f"{chat_id}:{card.message_id}"] = item
+
+
+async def _sync_join_admin_messages(
+    context: ContextTypes.DEFAULT_TYPE,
+    request: dict | None,
+    final_text: str,
+    exclude_ids: set[tuple[int, int]] | None = None,
+) -> None:
+    """Оновити всі старі повідомлення-заявки (прибрати кнопки, додати статус)."""
+    if not request:
+        return
+    exclude_ids = exclude_ids or set()
+    for key in request.get("admin_message_keys") or []:
+        ids = _parse_chat_message_key(key)
+        if ids is None or ids in exclude_ids:
+            continue
+        chat_id, message_id = ids
+        try:
+            await context.bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=final_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=None,
+            )
+        except TelegramError:
+            pass
 
 
 def _admin_message_is_media(message) -> bool:
@@ -3780,9 +4134,23 @@ def _admin_message_is_media(message) -> bool:
 
 async def _finish_admin_item(query, item: dict | None, message, suffix: str) -> None:
     if item is not None and item.get("admin_text"):
-        item["admin_text"] = proposal_admin_text(item)
-        await _edit_admin_text(query, item["admin_text"] + "\n\n" + suffix)
-        return
+        base_text = proposal_admin_text(item)
+        item["admin_text"] = base_text
+        try:
+            await query.edit_message_text(
+                text=base_text + "\n\n" + suffix,
+                parse_mode=ParseMode.HTML,
+                reply_markup=None,
+            )
+            return
+        except TelegramError:
+            # Старе медіа-повідомлення: текст не редагується — оновлюємо caption.
+            base_caption = (
+                item.get("admin_caption")
+                or "📥 <b>Материал на модерацию</b>"
+            )
+            await _edit_admin_caption(query, base_caption + "\n\n" + suffix)
+            return
     base_caption = (
         item.get("admin_caption") if item else _message_html_caption(message)
     ) or (
@@ -3880,6 +4248,10 @@ async def handle_media_action(
     message = query.message
     item = pending_media.get(key) or pending_media.get(payload)
 
+    if item is not None and _proposal_group_status(item) != "pending":
+        await query.answer("Предложение уже обработано.", show_alert=True)
+        return
+
     # ----- Смена категории (только для новых предложений) -----
     if action == "category":
         if item is None or not item.get("admin_text"):
@@ -3895,15 +4267,7 @@ async def handle_media_action(
         item["category"] = (
             "story" if item.get("category", "media") == "media" else "media"
         )
-        item["admin_text"] = proposal_admin_text(item)
-        try:
-            await query.edit_message_text(
-                text=item["admin_text"],
-                parse_mode=ParseMode.HTML,
-                reply_markup=proposal_admin_keyboard(item),
-            )
-        except TelegramError as exc:
-            logger.warning("Не вдалося змінити категорію в повідомленні: %s", exc)
+        await _sync_proposal_category(context, item)
         state.save()
         return
 
@@ -4076,7 +4440,7 @@ async def handle_media_action(
 
         media_processed.add(key)
         if item is not None:
-            item["status"] = "approved"
+            _mark_proposal_group(item, "approved")
             remove_media_file(item.get("path"))
         result_suffix = (
             "✅ <b>Опубликовано (с подписью)</b>"
@@ -4084,6 +4448,10 @@ async def handle_media_action(
             else "✅ <b>Опубликовано анонимно</b>"
         )
         await _finish_admin_item(query, item, message, result_suffix)
+        if item is not None:
+            await _sync_proposal_group(
+                context, item, result_suffix, exclude_ids=_query_ids_set(query)
+            )
         try:
             await context.bot.send_message(chat_id=user_id, text=user_text)
         except TelegramError as exc:
