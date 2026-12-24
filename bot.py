@@ -26,6 +26,7 @@ from telegram import (
     BotCommand,
     BotCommandScopeChat,
     BotCommandScopeDefault,
+    ChatPermissions,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Update,
@@ -1714,6 +1715,14 @@ def complaint_offender_label(item: dict) -> str:
     return " / ".join(parts) if parts else "не указан"
 
 
+COMPLAINT_ACTION_LABELS = {
+    "ban": "🚫 Забанить в чате",
+    "kick": "👢 Кикнуть из чата",
+    "mute": "🔇 Замутить на 24 часа",
+    "warn": "⚠️ Предупреждение в ЛС",
+}
+
+
 def complaint_admin_text(item: dict, status_suffix: str = "") -> str:
     if item.get("anonymous"):
         reporter = "Анонимно"
@@ -1725,40 +1734,60 @@ def complaint_admin_text(item: dict, status_suffix: str = "") -> str:
         f"На: {complaint_offender_label(item)}\n\n"
         f"<b>Текст жалобы:</b>\n<i>{html.escape(str(item.get('text', '')))}</i>"
     )
+    selected = [
+        a for a in (item.get("selected_actions") or []) if a in COMPLAINT_ACTION_LABELS
+    ]
+    applied = [
+        a for a in (item.get("applied_actions") or []) if a in COMPLAINT_ACTION_LABELS
+    ]
+    if selected:
+        text += (
+            "\n\n<b>Выбранные действия:</b> "
+            + ", ".join(COMPLAINT_ACTION_LABELS[a] for a in selected)
+        )
+    if applied:
+        text += (
+            "\n<b>Применённые действия:</b> "
+            + ", ".join(COMPLAINT_ACTION_LABELS[a] for a in applied)
+        )
     if status_suffix:
         text += "\n\n" + status_suffix
     return text
 
 
 def complaint_admin_keyboard(complaint_id: str, item: dict) -> InlineKeyboardMarkup:
-    rows = []
+    rows: list[list[InlineKeyboardButton]] = []
     if item.get("offender_id"):
+        selected = set(item.get("selected_actions") or [])
+
+        def toggle_button(action: str) -> InlineKeyboardButton:
+            mark = "☑️" if action in selected else "⬜"
+            return InlineKeyboardButton(
+                f"{mark} {COMPLAINT_ACTION_LABELS[action]}",
+                callback_data=f"complaint:toggle:{complaint_id}:{action}",
+            )
+
+        rows.append([toggle_button("ban"), toggle_button("kick")])
+        rows.append([toggle_button("mute"), toggle_button("warn")])
+        apply_label = "✅ Применить выбранное"
+        if selected:
+            apply_label += f" ({len(selected)})"
         rows.append(
             [
                 InlineKeyboardButton(
-                    "🚫 Забанить в чате",
-                    callback_data=f"complaint:ban:{complaint_id}",
-                ),
-                InlineKeyboardButton(
-                    "✅ Принять без действий",
-                    callback_data=f"complaint:accept:{complaint_id}",
-                ),
-            ]
-        )
-    else:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    "✅ Принять без действий",
-                    callback_data=f"complaint:accept:{complaint_id}",
+                    apply_label, callback_data=f"complaint:apply:{complaint_id}"
                 )
             ]
         )
     rows.append(
         [
             InlineKeyboardButton(
+                "✅ Принять без действий",
+                callback_data=f"complaint:accept:{complaint_id}",
+            ),
+            InlineKeyboardButton(
                 "❌ Отклонить", callback_data=f"complaint:reject:{complaint_id}"
-            )
+            ),
         ]
     )
     return InlineKeyboardMarkup(rows)
@@ -1929,13 +1958,191 @@ async def handle_report_callback(
     await query.answer()
 
 
-async def handle_complaint_action(
-    query, action: str, complaint_id: str, context: ContextTypes.DEFAULT_TYPE
+async def _apply_complaint_action(
+    context: ContextTypes.DEFAULT_TYPE, item: dict, action: str
+) -> tuple[bool, str]:
+    offender_id = item.get("offender_id")
+    if action == "warn":
+        if not offender_id:
+            return False, "ID нарушителя неизвестен"
+        try:
+            await context.bot.send_message(
+                chat_id=int(offender_id),
+                text=(
+                    "⚠️ Предупреждение от администрации чата.\n\n"
+                    "На вас поступила жалоба за нарушение правил. "
+                    "Пожалуйста, соблюдайте правила чата."
+                ),
+            )
+            return True, "предупреждение отправлено в ЛС"
+        except TelegramError as exc:
+            return False, f"не удалось отправить предупреждение: {exc}"
+
+    if not CHAT_ID:
+        return False, "CHAT_ID не настроен"
+    if not offender_id:
+        return False, "ID нарушителя неизвестен"
+
+    if action == "ban":
+        try:
+            await context.bot.ban_chat_member(chat_id=CHAT_ID, user_id=int(offender_id))
+            return True, "забанен в чате (добавлен в ЧС)"
+        except TelegramError as exc:
+            return False, str(exc)
+
+    if action == "kick":
+        try:
+            await context.bot.ban_chat_member(chat_id=CHAT_ID, user_id=int(offender_id))
+        except TelegramError as exc:
+            return False, str(exc)
+        try:
+            await context.bot.unban_chat_member(
+                chat_id=CHAT_ID, user_id=int(offender_id), only_if_banned=True
+            )
+            return True, "кикнут из чата"
+        except TelegramError as exc:
+            return False, f"забанен, но разбан не удался: {exc}"
+
+    if action == "mute":
+        permissions = ChatPermissions(
+            can_send_messages=False,
+            can_send_audios=False,
+            can_send_documents=False,
+            can_send_photos=False,
+            can_send_videos=False,
+            can_send_video_notes=False,
+            can_send_voice_notes=False,
+            can_send_polls=False,
+            can_send_other_messages=False,
+            can_add_web_page_previews=False,
+        )
+        until_date = datetime.now(timezone.utc) + timedelta(hours=24)
+        try:
+            await context.bot.restrict_chat_member(
+                chat_id=CHAT_ID,
+                user_id=int(offender_id),
+                permissions=permissions,
+                until_date=until_date,
+            )
+            return True, "замучен на 24 часа"
+        except TelegramError as exc:
+            return False, str(exc)
+
+    return False, "неизвестное действие"
+
+
+async def _finalize_complaint_application(
+    context: ContextTypes.DEFAULT_TYPE,
+    query,
+    complaint_id: str,
+    item: dict,
+    results: list[tuple[str, bool, str]],
+    admin_id: int,
 ) -> None:
-    if action not in ("ban", "accept", "reject"):
+    applied_now = [act for act, ok, _ in results if ok]
+    failed = [act for act, ok, _ in results if not ok]
+    applied_before = [
+        a for a in (item.get("applied_actions") or []) if a in COMPLAINT_ACTION_LABELS
+    ]
+    item["applied_actions"] = list(dict.fromkeys(applied_before + applied_now))
+
+    if failed:
+        item["status"] = "pending"
+        item["selected_actions"] = failed
+        state.save()
+        lines = ["⚠️ <b>Выполнено частично:</b>"]
+        for act, ok, message in results:
+            label = COMPLAINT_ACTION_LABELS.get(act, act)
+            mark = "✅" if ok else "❌"
+            lines.append(f"{mark} {label}: {html.escape(str(message))}")
+        lines.append(
+            "Повторите попытку для неудавшихся действий или снимите их."
+        )
+        try:
+            await query.edit_message_text(
+                complaint_admin_text(item) + "\n\n" + "\n".join(lines),
+                parse_mode=ParseMode.HTML,
+                reply_markup=complaint_admin_keyboard(complaint_id, item),
+            )
+        except TelegramError as exc:
+            logger.warning("Не вдалося оновити повідомлення жалоби: %s", exc)
+        return
+
+    item["status"] = "accepted"
+    item["selected_actions"] = []
+    item["action"] = ",".join(item["applied_actions"]) or "none"
+    item["processed_by"] = admin_id
+    item["processed_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    state.save()
+    lines = ["✅ <b>Жалоба принята</b>"]
+    for act, ok, message in results:
+        label = COMPLAINT_ACTION_LABELS.get(act, act)
+        lines.append(f"✅ {label}: {html.escape(str(message))}")
+    await _edit_admin_text(
+        query, complaint_admin_text(item) + "\n\n" + "\n".join(lines)
+    )
+    applied_labels = ", ".join(
+        COMPLAINT_ACTION_LABELS.get(a, a) for a in item["applied_actions"]
+    )
+    await _notify_reporter(
+        context,
+        item,
+        "✅ Ваша жалоба принята. К нарушителю применены меры: "
+        f"{applied_labels}.",
+    )
+
+
+async def handle_complaint_action(
+    query, action: str, payload: str, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    if action not in ("toggle", "apply", "ban", "accept", "reject"):
         await query.answer()
         return
 
+    # --- Мультивыбор действий (toggle) ---
+    if action == "toggle":
+        complaint_id, _, act = payload.partition(":")
+        if act not in COMPLAINT_ACTION_LABELS:
+            await query.answer("Неизвестное действие.", show_alert=True)
+            return
+        item = complaints.get(complaint_id)
+        if item is None:
+            await query.answer("Жалоба не найдена.", show_alert=True)
+            return
+        if item.get("status") != "pending" or complaint_id in complaint_in_progress:
+            await query.answer("Жалоба уже обработана.", show_alert=True)
+            return
+        if not item.get("offender_id"):
+            await query.answer(
+                "ID нарушителя неизвестен — действия с ним недоступны.",
+                show_alert=True,
+            )
+            return
+        selected = [
+            a
+            for a in (item.get("selected_actions") or [])
+            if a in COMPLAINT_ACTION_LABELS
+        ]
+        if act in selected:
+            selected.remove(act)
+            toast = "Действие убрано"
+        else:
+            selected.append(act)
+            toast = "Действие выбрано"
+        item["selected_actions"] = selected
+        state.save()
+        await query.answer(toast)
+        try:
+            await query.edit_message_text(
+                complaint_admin_text(item),
+                parse_mode=ParseMode.HTML,
+                reply_markup=complaint_admin_keyboard(complaint_id, item),
+            )
+        except TelegramError as exc:
+            logger.warning("Не вдалося оновити вибір дій у жалобі: %s", exc)
+        return
+
+    complaint_id = payload
     item = complaints.get(complaint_id)
     if item is None:
         await query.answer("Жалоба не найдена.", show_alert=True)
@@ -1945,14 +2152,75 @@ async def handle_complaint_action(
         return
 
     admin_id = query.from_user.id
-    offender_label = complaint_offender_label(item)
+    if action == "reject":
+        await query.answer()
+        reporter_id = item.get("reporter_id")
+        await _begin_rejection_prompt(
+            query,
+            context,
+            {
+                "kind": "complaint",
+                "key": _callback_message_key(query),
+                "complaint_id": complaint_id,
+                "user_id": reporter_id if isinstance(reporter_id, int) else 0,
+                "base_text": complaint_admin_text(item),
+            },
+        )
+        return
 
-    if action == "ban":
-        if not CHAT_ID:
-            await query.answer("CHAT_ID не настроен.", show_alert=True)
+    if action == "accept":
+        await query.answer()
+        item["status"] = "accepted"
+        item["action"] = "none"
+        item["selected_actions"] = []
+        item["processed_by"] = admin_id
+        item["processed_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        state.save()
+        await _edit_admin_text(
+            query,
+            complaint_admin_text(item)
+            + "\n\n✅ <b>Жалоба принята</b> (без действий с нарушителем)",
+        )
+        await _notify_reporter(
+            context, item, "✅ Ваша жалоба принята. Спасибо за обращение."
+        )
+        return
+
+    if action == "apply":
+        selected = [
+            a
+            for a in (item.get("selected_actions") or [])
+            if a in COMPLAINT_ACTION_LABELS
+        ]
+        if not selected:
+            await query.answer(
+                "Сначала выберите хотя бы одно действие кнопками ниже.",
+                show_alert=True,
+            )
             return
-        offender_id = item.get("offender_id")
-        if not offender_id:
+        if not item.get("offender_id"):
+            await query.answer(
+                "ID нарушителя неизвестен — действия с ним недоступны.",
+                show_alert=True,
+            )
+            return
+        await query.answer()
+        complaint_in_progress.add(complaint_id)
+        try:
+            results: list[tuple[str, bool, str]] = []
+            for act in selected:
+                ok, message = await _apply_complaint_action(context, item, act)
+                results.append((act, ok, message))
+        finally:
+            complaint_in_progress.discard(complaint_id)
+        await _finalize_complaint_application(
+            context, query, complaint_id, item, results, admin_id
+        )
+        return
+
+    # --- Сумісність зі старими кнопками «Забанить в чате» ---
+    if action == "ban":
+        if not item.get("offender_id"):
             await query.answer(
                 "ID нарушителя неизвестен — заблокируйте вручную.", show_alert=True
             )
@@ -1960,62 +2228,13 @@ async def handle_complaint_action(
         await query.answer()
         complaint_in_progress.add(complaint_id)
         try:
-            await context.bot.ban_chat_member(chat_id=CHAT_ID, user_id=offender_id)
-        except TelegramError as exc:
-            logger.error("Не вдалося забанити %s за скаргою %s: %s", offender_id, complaint_id, exc)
-            try:
-                await context.bot.send_message(
-                    chat_id=admin_id,
-                    text=(
-                        "❌ Не удалось забанить пользователя "
-                        f"{offender_label} в чате:\n<code>{html.escape(str(exc))}</code>\n\n"
-                        "Проверьте, что бот — администратор с правом блокировки, "
-                        "и попробуйте ещё раз."
-                    ),
-                    parse_mode=ParseMode.HTML,
-                )
-            except TelegramError:
-                pass
-            return
+            ok, message = await _apply_complaint_action(context, item, "ban")
         finally:
             complaint_in_progress.discard(complaint_id)
-
-        item["status"] = "accepted"
-        item["action"] = "ban"
-        item["processed_by"] = admin_id
-        item["processed_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        state.save()
-        await _edit_admin_text(
-            query,
-            complaint_admin_text(item)
-            + "\n\n✅ <b>Жалоба принята</b>\n"
-            + f"Нарушитель {offender_label} забанен в чате.",
-        )
-        await _notify_reporter(
-            context,
-            item,
-            "✅ Ваша жалоба принята. Нарушитель заблокирован в чате.",
+        await _finalize_complaint_application(
+            context, query, complaint_id, item, [("ban", ok, message)], admin_id
         )
         return
-
-    await query.answer()
-    item["status"] = "accepted" if action == "accept" else "rejected"
-    item["action"] = "none"
-    item["processed_by"] = admin_id
-    item["processed_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    state.save()
-    if action == "accept":
-        await _edit_admin_text(
-            query, complaint_admin_text(item) + "\n\n✅ <b>Жалоба принята</b> (без блокировки)"
-        )
-        await _notify_reporter(
-            context, item, "✅ Ваша жалоба принята. Спасибо за обращение."
-        )
-    else:
-        await _edit_admin_text(
-            query, complaint_admin_text(item) + "\n\n❌ <b>Отклонено</b>"
-        )
-        await _notify_reporter(context, item, "❌ Ваша жалоба отклонена.")
 
 
 async def _notify_reporter(context: ContextTypes.DEFAULT_TYPE, item: dict, text: str) -> None:
@@ -3857,6 +4076,31 @@ async def _complete_rejection(context: ContextTypes.DEFAULT_TYPE, admin_id: int,
             "❌ К сожалению, ваша заявка на вступление отклонена.\n\n"
             f"Причина: {reason}"
         )
+    elif kind == "complaint":
+        complaint_id = pending.get("complaint_id") or pending.get("key")
+        item = complaints.get(str(complaint_id))
+        if item is None:
+            await context.bot.send_message(chat_id=admin_id, text="Жалоба не найдена.")
+            return
+        if item.get("status") != "pending":
+            await context.bot.send_message(chat_id=admin_id, text="Жалоба уже обработана.")
+            return
+        item["status"] = "rejected"
+        item["action"] = "none"
+        item["selected_actions"] = []
+        item["reject_reason"] = reason
+        item["processed_by"] = admin_id
+        item["processed_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        state.save()
+        admin_text = complaint_admin_text(item) + "\n\n" + suffix
+        if chat_id is not None and message_id is not None:
+            await _edit_text_by_ids(context, chat_id, message_id, admin_text)
+        await _notify_reporter(
+            context,
+            item,
+            f"❌ Ваша жалоба отклонена.\n\nПричина: {reason}",
+        )
+        return
     else:
         return
 
