@@ -774,8 +774,7 @@ def settings_keyboard() -> InlineKeyboardMarkup:
 def settings_text() -> str:
     return (
         "⚙️ <b>Настройки бота</b>\n\n"
-        "Выберите действие кнопкой ниже.\n"
-        "Команды: <code>/setwelcome текст</code>, <code>/setchat ID_или_@username</code>."
+        "Выберите действие кнопкой ниже."
     )
 
 
@@ -856,41 +855,37 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not message or not user or message.chat.type != "private":
         return
 
-    if is_admin(user.id):
-        await message.reply_text(
-            "🔐 Вы в режиме администратора.\n\n"
-            "Нажмите кнопку ниже, чтобы открыть настройки.",
-            reply_markup=InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            "⚙️ Настройки", callback_data="settings:menu"
-                        )
-                    ]
-                ]
-            ),
-        )
-        return
-
     member = await is_chat_member(context, user.id)
+    can_propose = is_admin(user.id) or member
     text = "👋 Выберите действие:"
-    if member:
-        text += (
-            "\n\n📤 «Предложить материал» — фото, видео, кружок или текстовая история.\n"
-            "🚩 «Пожаловаться на пользователя» — сообщить администрации о нарушителе.\n"
-            "⏳ «Терпеть» — задания на выдержку, каталог и достижения."
+    hints: list[str] = []
+    if can_propose:
+        hints.append(
+            "📤 «Предложить материал» — фото, видео, кружок или текстовая история."
         )
+    if member:
+        hints.append(
+            "🚩 «Пожаловаться на пользователя» — сообщить администрации о нарушителе."
+        )
+        hints.append("⏳ «Терпеть» — задания на выдержку, каталог и достижения.")
+    if hints:
+        text += "\n\n" + "\n".join(hints)
     else:
         text += "\n\nℹ️ Предлагать материалы и жаловаться могут только участники чата."
-    await message.reply_text(text, reply_markup=main_menu_keyboard(member))
+    await message.reply_text(
+        text, reply_markup=main_menu_keyboard(member, can_propose)
+    )
 
 
-def main_menu_keyboard(member: bool) -> InlineKeyboardMarkup:
+def main_menu_keyboard(member: bool, can_propose: bool | None = None) -> InlineKeyboardMarkup:
+    if can_propose is None:
+        can_propose = member
     rows = []
-    if member:
+    if can_propose:
         rows.append(
             [InlineKeyboardButton("📤 Предложить материал", callback_data="prop:start")]
         )
+    if member:
         rows.append(
             [
                 InlineKeyboardButton(
@@ -1031,7 +1026,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             state.set_welcome(new_text)
             await message.reply_text("✅ Приветственное сообщение обновлено.")
             await message.reply_text("Предварительный просмотр:\n\n" + new_text)
-        return
+            return
+        # Якщо адмін не в адмін-флоу — далі працюють звичайні користувацькі сценарії
+        # (подання пропозицій, скарги, «Потерпеть» тощо).
 
     # --- Рівень складності та тригер «потерпеть» в особистих повідомленнях ---
     low_text = message.text.strip().lower()
@@ -1353,12 +1350,7 @@ async def _finalize_proposal(context: ContextTypes.DEFAULT_TYPE, user, draft: di
 async def handle_media_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     user = update.effective_user
-    if (
-        not message
-        or not user
-        or message.chat.type != "private"
-        or is_admin(user.id)
-    ):
+    if not message or not user or message.chat.type != "private":
         return
 
     # --- Скарга: пересилання повідомлення від нарушителя ---
@@ -1581,7 +1573,7 @@ async def handle_proposal_callback(
     user_id = user.id
 
     if action == "start":
-        if not await is_chat_member(context, user_id):
+        if not (is_admin(user_id) or await is_chat_member(context, user_id)):
             await query.answer(
                 "Предлагать материалы могут только участники чата.", show_alert=True
             )
@@ -4835,7 +4827,7 @@ async def setup_bot_profile(application: Application) -> None:
     # Команди для звичайних користувачів.
     try:
         await bot.set_my_commands(
-            [BotCommand("start", "Подать заявку на вступление")],
+            [BotCommand("start", "Запустить бота")],
             scope=BotCommandScopeDefault(),
         )
     except TelegramError as exc:
@@ -4843,11 +4835,8 @@ async def setup_bot_profile(application: Application) -> None:
 
     # Команди для адміністраторів (видно лише в їхніх чатах з ботом).
     admin_commands = [
-        BotCommand("start", "Панель администратора"),
+        BotCommand("start", "Запустить бота"),
         BotCommand("settings", "Настройки бота"),
-        BotCommand("setwelcome", "Изменить приветственное сообщение"),
-        BotCommand("setchat", "Установить чат для публикаций"),
-        BotCommand("cancel", "Отменить ввод"),
     ]
     for admin_id in sorted(ADMIN_IDS):
         try:
