@@ -1793,6 +1793,54 @@ def complaint_admin_keyboard(complaint_id: str, item: dict) -> InlineKeyboardMar
     return InlineKeyboardMarkup(rows)
 
 
+def _register_complaint_message(item: dict, key: str | None) -> None:
+    if not key or str(key).startswith("callback:"):
+        return
+    keys = item.setdefault("admin_message_keys", [])
+    if key not in keys:
+        keys.append(key)
+
+
+async def _sync_complaint_messages(
+    context: ContextTypes.DEFAULT_TYPE,
+    complaint_id: str,
+    item: dict,
+    suffix: str = "",
+    *,
+    with_keyboard: bool = False,
+    exclude_ids: set[tuple[int, int]] | None = None,
+) -> None:
+    """Оновити всі повідомлення-картки/оригінали однієї скарги."""
+    exclude_ids = exclude_ids or set()
+    text = complaint_admin_text(item)
+    if suffix:
+        text += "\n\n" + suffix
+    for key in list(item.get("admin_message_keys") or []):
+        ids = _parse_chat_message_key(str(key))
+        if ids is None or ids in exclude_ids:
+            continue
+        chat_id, message_id = ids
+        try:
+            await context.bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=(
+                    complaint_admin_keyboard(complaint_id, item)
+                    if with_keyboard
+                    else None
+                ),
+            )
+        except TelegramError as exc:
+            logger.warning(
+                "Не вдалося оновити повідомлення жалоби %s:%s: %s",
+                chat_id,
+                message_id,
+                exc,
+            )
+
+
 def extract_forwarded_user(message) -> tuple[int | None, str | None, str | None] | None:
     """Витягти користувача з пересланого повідомлення (forward_origin)."""
     if message is None:
@@ -1856,11 +1904,24 @@ async def _finalize_complaint(context: ContextTypes.DEFAULT_TYPE, user, draft: d
     }
     complaints[complaint_id] = item
     state.save()
-    sent = await notify_admins(
-        context,
-        complaint_admin_text(item),
-        reply_markup=complaint_admin_keyboard(complaint_id, item),
-    )
+    sent = 0
+    admin_message_keys: list[str] = []
+    for admin_id in sorted(ADMIN_IDS):
+        try:
+            sent_msg = await context.bot.send_message(
+                chat_id=admin_id,
+                text=complaint_admin_text(item),
+                parse_mode=ParseMode.HTML,
+                reply_markup=complaint_admin_keyboard(complaint_id, item),
+            )
+            admin_message_keys.append(f"{admin_id}:{sent_msg.message_id}")
+            sent += 1
+        except TelegramError as exc:
+            logger.warning(
+                "Не вдалося надіслати жалобу адміністратору %s: %s", admin_id, exc
+            )
+    item["admin_message_keys"] = admin_message_keys
+    state.save()
     if sent == 0:
         complaints.pop(complaint_id, None)
         state.save()
@@ -2058,14 +2119,13 @@ async def _finalize_complaint_application(
         lines.append(
             "Повторите попытку для неудавшихся действий или снимите их."
         )
-        try:
-            await query.edit_message_text(
-                complaint_admin_text(item) + "\n\n" + "\n".join(lines),
-                parse_mode=ParseMode.HTML,
-                reply_markup=complaint_admin_keyboard(complaint_id, item),
-            )
-        except TelegramError as exc:
-            logger.warning("Не вдалося оновити повідомлення жалоби: %s", exc)
+        await _sync_complaint_messages(
+            context,
+            complaint_id,
+            item,
+            "\n".join(lines),
+            with_keyboard=True,
+        )
         return
 
     item["status"] = "accepted"
@@ -2078,8 +2138,8 @@ async def _finalize_complaint_application(
     for act, ok, message in results:
         label = COMPLAINT_ACTION_LABELS.get(act, act)
         lines.append(f"✅ {label}: {html.escape(str(message))}")
-    await _edit_admin_text(
-        query, complaint_admin_text(item) + "\n\n" + "\n".join(lines)
+    await _sync_complaint_messages(
+        context, complaint_id, item, "\n".join(lines), with_keyboard=False
     )
     applied_labels = ", ".join(
         COMPLAINT_ACTION_LABELS.get(a, a) for a in item["applied_actions"]
@@ -2118,6 +2178,7 @@ async def handle_complaint_action(
                 show_alert=True,
             )
             return
+        _register_complaint_message(item, _callback_message_key(query))
         selected = [
             a
             for a in (item.get("selected_actions") or [])
@@ -2132,14 +2193,9 @@ async def handle_complaint_action(
         item["selected_actions"] = selected
         state.save()
         await query.answer(toast)
-        try:
-            await query.edit_message_text(
-                complaint_admin_text(item),
-                parse_mode=ParseMode.HTML,
-                reply_markup=complaint_admin_keyboard(complaint_id, item),
-            )
-        except TelegramError as exc:
-            logger.warning("Не вдалося оновити вибір дій у жалобі: %s", exc)
+        await _sync_complaint_messages(
+            context, complaint_id, item, with_keyboard=True
+        )
         return
 
     complaint_id = payload
@@ -2151,6 +2207,7 @@ async def handle_complaint_action(
         await query.answer("Жалоба уже обработана.", show_alert=True)
         return
 
+    _register_complaint_message(item, _callback_message_key(query))
     admin_id = query.from_user.id
     if action == "reject":
         await query.answer()
@@ -2176,10 +2233,12 @@ async def handle_complaint_action(
         item["processed_by"] = admin_id
         item["processed_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         state.save()
-        await _edit_admin_text(
-            query,
-            complaint_admin_text(item)
-            + "\n\n✅ <b>Жалоба принята</b> (без действий с нарушителем)",
+        await _sync_complaint_messages(
+            context,
+            complaint_id,
+            item,
+            "✅ <b>Жалоба принята</b> (без действий с нарушителем)",
+            with_keyboard=False,
         )
         await _notify_reporter(
             context, item, "✅ Ваша жалоба принята. Спасибо за обращение."
@@ -3563,12 +3622,13 @@ async def handle_settings_action(query, action: str, context) -> None:
 
         # --- Жалобы ---
         for complaint_id, item in pending_complaints[:25]:
-            await context.bot.send_message(
+            card = await context.bot.send_message(
                 chat_id=chat_id,
                 text=complaint_admin_text(item),
                 parse_mode=ParseMode.HTML,
                 reply_markup=complaint_admin_keyboard(complaint_id, item),
             )
+            _register_complaint_message(item, f"{chat_id}:{card.message_id}")
         if len(pending_complaints) > 25:
             await context.bot.send_message(
                 chat_id=chat_id,
@@ -4092,9 +4152,9 @@ async def _complete_rejection(context: ContextTypes.DEFAULT_TYPE, admin_id: int,
         item["processed_by"] = admin_id
         item["processed_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         state.save()
-        admin_text = complaint_admin_text(item) + "\n\n" + suffix
-        if chat_id is not None and message_id is not None:
-            await _edit_text_by_ids(context, chat_id, message_id, admin_text)
+        await _sync_complaint_messages(
+            context, str(complaint_id), item, suffix, with_keyboard=False
+        )
         await _notify_reporter(
             context,
             item,
