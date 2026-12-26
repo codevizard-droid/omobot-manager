@@ -172,6 +172,8 @@ class State:
         self.user_achievements: dict[str, dict] = {}
         # Активні сесії «Потерпеть»: user_id -> {...}
         self.patience_sessions: dict[int, dict] = {}
+        # Опубліковані історії (для редагування/видалення): story_id -> {...}
+        self.published_stories: dict[str, dict] = {}
 
         # Upstash Redis REST (безкоштовний тариф, без картки)
         self.upstash_url = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
@@ -199,6 +201,7 @@ class State:
             "user_stats": self.user_stats,
             "user_achievements": self.user_achievements,
             "patience_sessions": self.patience_sessions,
+            "published_stories": self.published_stories,
         }
 
     def _apply_data(self, data: dict) -> None:
@@ -283,6 +286,13 @@ class State:
                     continue
                 if isinstance(session, dict):
                     self.patience_sessions[uid_int] = session
+
+        self.published_stories.clear()
+        saved_stories = data.get("published_stories")
+        if isinstance(saved_stories, dict):
+            for sid, story in saved_stories.items():
+                if isinstance(sid, str) and isinstance(story, dict):
+                    self.published_stories[sid] = story
 
     def _load(self) -> None:
         try:
@@ -479,6 +489,7 @@ achievements: dict[str, dict] = state.achievements
 user_stats: dict[str, dict] = state.user_stats
 user_achievements: dict[str, dict] = state.user_achievements
 patience_sessions: dict[int, dict] = state.patience_sessions
+published_stories: dict[str, dict] = state.published_stories
 # user_id -> активний request_id (відновлюємо зі збережених заявок)
 user_join_request: dict[int, str] = {}
 
@@ -763,6 +774,7 @@ def settings_keyboard() -> InlineKeyboardMarkup:
                 )
             ],
             [
+                InlineKeyboardButton("📖 Истории", callback_data="stories:menu"),
                 InlineKeyboardButton("🎯 Задания", callback_data="admin:tasks_menu"),
                 InlineKeyboardButton("🏆 Достижения", callback_data="admin:ach_menu"),
             ],
@@ -1532,6 +1544,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if category == "fallback":
         await handle_fallback_callback(query, action, payload, context)
+        return
+
+    if category == "stories":
+        await handle_stories_callback(query, action, payload, context)
         return
 
     if category == "complaint":
@@ -3228,6 +3244,28 @@ async def handle_admin_flow_text(
     step = flow.get("step")
     raw = text.strip()
 
+    if typ == "story_edit":
+        if not raw:
+            await message.reply_text("❌ Текст истории не может быть пустым.")
+            return True
+        parts = flow.setdefault("parts", [])
+        if len(parts) >= MAX_STORY_PARTS:
+            await message.reply_text(
+                f"❌ Достигнут лимит частей ({MAX_STORY_PARTS}). Нажмите «Готово»."
+            )
+            return True
+        parts.append(text)
+        await message.reply_text(
+            f"📝 Часть {len(parts)} принята. Отправьте следующую часть или нажмите «Готово».",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("✅ Готово", callback_data="stories:edit_done")],
+                    [InlineKeyboardButton("❌ Отмена", callback_data="admin:flow_cancel")],
+                ]
+            ),
+        )
+        return True
+
     if typ == "task_add" and step == "text":
         if not raw:
             await message.reply_text("❌ Текст задания не может быть пустым.")
@@ -3421,6 +3459,372 @@ async def handle_admin_flow_text(
         "Пожалуйста, завершите текущее действие кнопками выше или нажмите /cancel."
     )
     return True
+
+
+def story_full_text(record: dict) -> str:
+    text = str(record.get("text", ""))
+    if record.get("format") == "signed" and record.get("signature"):
+        text += "\n\n" + SIGNATURE_PREFIX + str(record["signature"])
+    return text
+
+
+def story_targets_text(record: dict) -> str:
+    targets = []
+    if record.get("chat_message_ids"):
+        targets.append("чат (тема историй)")
+    if record.get("channel_message_ids"):
+        targets.append("канал")
+    return ", ".join(targets) if targets else "—"
+
+
+def story_admin_card_text(record: dict, suffix: str = "") -> str:
+    text = str(record.get("text", ""))
+    if len(text) > 700:
+        text = text[:700] + "…"
+    signed = (
+        f"да — {html.escape(str(record.get('signature')))}"
+        if record.get("format") == "signed" and record.get("signature")
+        else "нет (анонимно)"
+    )
+    lines = [
+        "📖 <b>История</b>",
+        "",
+        f"Автор: {record.get('label') or '—'}",
+        f"Подпись: {signed}",
+        f"Опубликовано: {str(record.get('published_at', ''))[:16].replace('T', ' ')}",
+    ]
+    if record.get("edited_at"):
+        lines.append(
+            f"Изменено: {str(record.get('edited_at', ''))[:16].replace('T', ' ')}"
+        )
+    lines += [
+        f"Где опубликовано: {story_targets_text(record)}",
+        "",
+        "<b>Текст:</b>",
+        f"<i>{html.escape(text)}</i>",
+    ]
+    if suffix:
+        lines += ["", suffix]
+    return "\n".join(lines)
+
+
+def story_admin_keyboard(story_id: str, record: dict) -> InlineKeyboardMarkup | None:
+    if record.get("status") != "published":
+        return None
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "✏️ Редактировать", callback_data=f"stories:edit:{story_id}"
+                ),
+                InlineKeyboardButton(
+                    "🗑 Удалить", callback_data=f"stories:delete:{story_id}"
+                ),
+            ]
+        ]
+    )
+
+
+def _register_story_card(record: dict, key: str | None) -> None:
+    if not key or str(key).startswith("callback:"):
+        return
+    keys = record.setdefault("admin_message_keys", [])
+    if key not in keys:
+        keys.append(key)
+
+
+async def _sync_story_cards(
+    context: ContextTypes.DEFAULT_TYPE,
+    record: dict,
+    suffix: str = "",
+) -> None:
+    story_id = str(record.get("id", ""))
+    text = story_admin_card_text(record, suffix)
+    keyboard = story_admin_keyboard(story_id, record)
+    for key in list(record.get("admin_message_keys") or []):
+        ids = _parse_chat_message_key(str(key))
+        if ids is None:
+            continue
+        chat_id, message_id = ids
+        try:
+            await context.bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+        except TelegramError as exc:
+            logger.warning(
+                "Не вдалося оновити картку історії %s:%s: %s",
+                chat_id,
+                message_id,
+                exc,
+            )
+
+
+async def _delete_story_messages(
+    context: ContextTypes.DEFAULT_TYPE,
+    record: dict,
+    chat_message_ids: list[int] | None = None,
+    channel_message_ids: list[int] | None = None,
+) -> tuple[int, int, list[str]]:
+    errors: list[str] = []
+    deleted_chat = 0
+    deleted_channel = 0
+    chat_id = record.get("chat_id") or CHAT_ID
+    channel_id = record.get("channel_id") or CROSSPOST_CHANNEL_ID
+    chat_ids = (
+        chat_message_ids
+        if chat_message_ids is not None
+        else (record.get("chat_message_ids") or [])
+    )
+    channel_ids = (
+        channel_message_ids
+        if channel_message_ids is not None
+        else (record.get("channel_message_ids") or [])
+    )
+    for message_id in chat_ids:
+        if chat_id is None:
+            errors.append("CHAT_ID не настроен — сообщения чата не удалены")
+            break
+        try:
+            await context.bot.delete_message(chat_id=chat_id, message_id=int(message_id))
+            deleted_chat += 1
+        except TelegramError as exc:
+            errors.append(f"чат, сообщение {message_id}: {exc}")
+    for message_id in channel_ids:
+        if channel_id is None:
+            errors.append("CROSSPOST_CHANNEL_ID не настроен — сообщения канала не удалены")
+            break
+        try:
+            await context.bot.delete_message(
+                chat_id=channel_id, message_id=int(message_id)
+            )
+            deleted_channel += 1
+        except TelegramError as exc:
+            errors.append(f"канал, сообщение {message_id}: {exc}")
+    return deleted_chat, deleted_channel, errors
+
+
+async def _publish_edited_story(
+    context: ContextTypes.DEFAULT_TYPE, record: dict, new_text: str
+) -> tuple[list[int], list[int]]:
+    full_text = new_text
+    if record.get("format") == "signed" and record.get("signature"):
+        full_text += "\n\n" + SIGNATURE_PREFIX + str(record["signature"])
+
+    new_chat: list[int] = []
+    new_channel: list[int] = []
+    published: list[tuple[int | str, int]] = []
+    try:
+        if record.get("chat_message_ids"):
+            chat_id = record.get("chat_id") or CHAT_ID
+            if chat_id is None or TOPIC_ID_STORIES is None:
+                raise TelegramError("не настроены CHAT_ID/TOPIC_ID_STORIES для чата")
+            msgs = await _send_proposal_to_target(
+                context, chat_id, TOPIC_ID_STORIES, "text", full_text, None, None, None
+            )
+            published.extend(msgs)
+            new_chat = [int(mid) for _, mid in msgs]
+        if record.get("channel_message_ids"):
+            channel_id = record.get("channel_id") or CROSSPOST_CHANNEL_ID
+            if channel_id is None:
+                raise TelegramError("не настроен CROSSPOST_CHANNEL_ID для канала")
+            msgs = await _send_proposal_to_target(
+                context, channel_id, None, "text", full_text, None, None, None
+            )
+            published.extend(msgs)
+            new_channel = [int(mid) for _, mid in msgs]
+    except TelegramError:
+        await _rollback_published(context, published)
+        raise
+    if not new_chat and not new_channel:
+        raise TelegramError("история не привязана ни к чату, ни к каналу")
+    return new_chat, new_channel
+
+
+async def _apply_story_edit(
+    context: ContextTypes.DEFAULT_TYPE,
+    query,
+    story_id: str,
+    new_text: str,
+) -> None:
+    record = published_stories.get(story_id)
+    if record is None or record.get("status") != "published":
+        await _edit_admin_text(query, "❌ История не найдена или уже удалена.")
+        return
+    new_text = new_text.strip()
+    if not new_text:
+        await _edit_admin_text(query, "❌ Текст истории не может быть пустым.")
+        return
+    try:
+        new_chat, new_channel = await _publish_edited_story(context, record, new_text)
+    except TelegramError as exc:
+        await _edit_admin_text(
+            query,
+            "❌ <b>Не удалось обновить историю.</b>\n"
+            f"<code>{html.escape(str(exc))}</code>\n\n"
+            "Старые сообщения не тронуты. Попробуйте ещё раз.",
+        )
+        return
+
+    old_chat = list(record.get("chat_message_ids") or [])
+    old_channel = list(record.get("channel_message_ids") or [])
+    _, _, errors = await _delete_story_messages(
+        context, record, old_chat, old_channel
+    )
+    record["chat_message_ids"] = new_chat
+    record["channel_message_ids"] = new_channel
+    record["text"] = new_text
+    record["edited_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    record["status"] = "published"
+    state.save()
+    suffix = "✅ <b>История обновлена</b>"
+    if errors:
+        suffix += "\n⚠️ Не всё удалилось: " + "; ".join(html.escape(e) for e in errors)
+    await _sync_story_cards(context, record, suffix)
+    await _edit_admin_text(
+        query,
+        "✅ История обновлена и переопубликована.\n"
+        f"Направления: {html.escape(story_targets_text(record))}",
+    )
+
+
+async def handle_stories_callback(
+    query, action: str, payload: str, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    admin_id = query.from_user.id
+
+    if action == "menu":
+        await query.answer()
+        stories = sorted(
+            (r for r in published_stories.values() if r.get("status") == "published"),
+            key=lambda r: str(r.get("published_at", "")),
+            reverse=True,
+        )
+        overview = "📖 <b>Опубликованные истории</b>"
+        if not stories:
+            overview += "\n\nОпубликованных историй пока нет."
+            await query.message.reply_text(overview, parse_mode=ParseMode.HTML)
+            return
+        overview += (
+            f"\n\nВсего: <b>{len(stories)}</b>\n"
+            "Ниже — карточки с кнопками «Редактировать» и «Удалить»."
+        )
+        await query.message.reply_text(overview, parse_mode=ParseMode.HTML)
+        chat_id = query.message.chat.id
+        for record in stories[:20]:
+            card = await context.bot.send_message(
+                chat_id=chat_id,
+                text=story_admin_card_text(record),
+                parse_mode=ParseMode.HTML,
+                reply_markup=story_admin_keyboard(str(record.get("id")), record),
+            )
+            _register_story_card(record, f"{chat_id}:{card.message_id}")
+        if len(stories) > 20:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=f"…и ещё {len(stories) - 20} историй.",
+            )
+        state.save()
+        return
+
+    if action == "edit":
+        record = published_stories.get(payload)
+        if record is None or record.get("status") != "published":
+            await query.answer("История не найдена или уже удалена.", show_alert=True)
+            return
+        await query.answer()
+        awaiting_welcome.discard(admin_id)
+        awaiting_chat.discard(admin_id)
+        pending_rejections.pop(admin_id, None)
+        admin_flows[admin_id] = {
+            "type": "story_edit",
+            "story_id": payload,
+            "parts": [],
+        }
+        await query.message.reply_text(
+            "✏️ Отправьте новый текст истории одним или несколькими сообщениями. "
+            "Когда закончите — нажмите «✅ Готово».\n"
+            "Подпись и направления публикации сохранятся. Чтобы отменить — /cancel.",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Отмена", callback_data="admin:flow_cancel")]]
+            ),
+        )
+        return
+
+    if action == "edit_done":
+        flow = admin_flows.get(admin_id)
+        if not flow or flow.get("type") != "story_edit" or not flow.get("parts"):
+            await query.answer("Сначала отправьте новый текст истории.", show_alert=True)
+            return
+        await query.answer()
+        admin_flows.pop(admin_id, None)
+        await _apply_story_edit(
+            context, query, str(flow.get("story_id")), "\n".join(flow["parts"])
+        )
+        return
+
+    if action == "delete":
+        record = published_stories.get(payload)
+        if record is None or record.get("status") != "published":
+            await query.answer("История не найдена или уже удалена.", show_alert=True)
+            return
+        await query.answer()
+        await query.message.reply_text(
+            "🗑 <b>Удалить историю?</b>\n\n"
+            + story_admin_card_text(record)
+            + "\n\nСообщения будут удалены из чата и канала (где они есть).",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "✅ Да, удалить",
+                            callback_data=f"stories:delete_confirm:{payload}",
+                        ),
+                        InlineKeyboardButton(
+                            "❌ Отмена",
+                            callback_data=f"stories:delete_cancel:{payload}",
+                        ),
+                    ]
+                ]
+            ),
+        )
+        return
+
+    if action == "delete_cancel":
+        await query.answer("Отменено.")
+        try:
+            await query.edit_message_text("❌ Удаление отменено.")
+        except TelegramError:
+            pass
+        return
+
+    if action == "delete_confirm":
+        record = published_stories.get(payload)
+        if record is None or record.get("status") != "published":
+            await query.answer("История не найдена или уже удалена.", show_alert=True)
+            return
+        await query.answer()
+        deleted_chat, deleted_channel, errors = await _delete_story_messages(
+            context, record
+        )
+        record["status"] = "deleted"
+        record["deleted_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        state.save()
+        suffix = (
+            "🗑 <b>История удалена</b>\n"
+            f"Удалено сообщений: чат — {deleted_chat}, канал — {deleted_channel}."
+        )
+        if errors:
+            suffix += "\n⚠️ " + "; ".join(html.escape(e) for e in errors)
+        await _sync_story_cards(context, record, suffix)
+        await _edit_admin_text(query, suffix)
+        return
+
+    await query.answer()
 
 
 async def handle_settings_action(query, action: str, context) -> None:
@@ -4861,6 +5265,8 @@ async def handle_fallback_callback(
 
         results: list[tuple[str, bool, str]] = []
         successes: list[str] = []
+        chat_story_ids: list[int] = []
+        channel_story_ids: list[int] = []
         if payload_error:
             results = [(t, False, payload_error) for t in selected]
         else:
@@ -4872,7 +5278,7 @@ async def handle_fallback_callback(
                     continue
                 chat_id, thread_id = info
                 try:
-                    await _send_proposal_to_target(
+                    sent_messages = await _send_proposal_to_target(
                         context,
                         chat_id,
                         thread_id,
@@ -4884,6 +5290,11 @@ async def handle_fallback_callback(
                     )
                     results.append((target, True, "опубликовано"))
                     successes.append(target)
+                    sent_ids = [int(mid) for _, mid in sent_messages]
+                    if target == "channel":
+                        channel_story_ids.extend(sent_ids)
+                    elif target == "chat_stories":
+                        chat_story_ids.extend(sent_ids)
                 except TelegramError as exc:
                     results.append((target, False, str(exc)))
 
@@ -4903,6 +5314,10 @@ async def handle_fallback_callback(
             item["fallback_error"] = ""
             _mark_proposal_group(item, "approved")
             remove_media_file(item.get("path"))
+            if content_type == "text" and chat_story_ids:
+                _record_published_story(
+                    item, chat_story_ids, channel_story_ids
+                )
             state.save()
             await _sync_proposal_group(context, item, result_text)
             await _sync_fallback_messages(context, item, result_text, None)
@@ -4943,6 +5358,43 @@ async def handle_fallback_callback(
     finally:
         media_in_progress.discard(lock_key)
         state.save()
+
+
+def _record_published_story(
+    item: dict,
+    chat_message_ids: list[int],
+    channel_message_ids: list[int] | None = None,
+) -> dict | None:
+    ctype = item.get("content_type") or item.get("media_type")
+    text_parts = list(item.get("text_parts") or [])
+    if text_parts:
+        ctype = "text"
+    if ctype != "text" or not chat_message_ids:
+        return None
+    story_id = "story_" + str(item.get("id") or uuid.uuid4().hex[:10])
+    record = {
+        "id": story_id,
+        "proposal_id": item.get("id"),
+        "user_id": item.get("user_id"),
+        "label": item.get("label"),
+        "format": item.get("format", "anon"),
+        "signature": item.get("signature"),
+        "text": "\n".join(text_parts),
+        "chat_message_ids": [int(x) for x in chat_message_ids],
+        "channel_message_ids": [int(x) for x in (channel_message_ids or [])],
+        "chat_id": CHAT_ID,
+        "channel_id": CROSSPOST_CHANNEL_ID,
+        "published_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "edited_at": None,
+        "status": "published",
+        "admin_message_keys": [],
+    }
+    previous = published_stories.get(story_id)
+    if previous and previous.get("admin_message_keys"):
+        record["admin_message_keys"] = list(previous["admin_message_keys"])
+    published_stories[story_id] = record
+    state.save()
+    return record
 
 
 async def handle_media_action(
@@ -5087,6 +5539,8 @@ async def handle_media_action(
                 file_input = video_note_obj.file_id
 
         published: list[tuple[int | str, int]] = []
+        channel_messages: list[tuple[int | str, int]] = []
+        chat_messages: list[tuple[int | str, int]] = []
         try:
             if content_type == "text" and not full_text.strip():
                 raise TelegramError("Текст предложения пуст")
@@ -5096,30 +5550,28 @@ async def handle_media_action(
             # Спочатку канал (без тем), потім чат/тему. Спойлер — лише для медіа.
             # Якщо будь-який крок не вдався — видаляємо все вже опубліковане,
             # щоб не було дублювання і часткової публікації.
-            published.extend(
-                await _send_proposal_to_target(
-                    context,
-                    CROSSPOST_CHANNEL_ID,
-                    None,
-                    content_type,
-                    full_text,
-                    file_input,
-                    sig_line,
-                    sig_caption,
-                )
+            channel_messages = await _send_proposal_to_target(
+                context,
+                CROSSPOST_CHANNEL_ID,
+                None,
+                content_type,
+                full_text,
+                file_input,
+                sig_line,
+                sig_caption,
             )
-            published.extend(
-                await _send_proposal_to_target(
-                    context,
-                    CHAT_ID,
-                    topic_id,
-                    content_type,
-                    full_text,
-                    file_input,
-                    sig_line,
-                    sig_caption,
-                )
+            published.extend(channel_messages)
+            chat_messages = await _send_proposal_to_target(
+                context,
+                CHAT_ID,
+                topic_id,
+                content_type,
+                full_text,
+                file_input,
+                sig_line,
+                sig_caption,
             )
+            published.extend(chat_messages)
         except TelegramError as exc:
             logger.error("Не вдалося опублікувати пропозицію %s: %s", key, exc)
             await _rollback_published(context, published)
@@ -5138,6 +5590,16 @@ async def handle_media_action(
         if item is not None:
             _mark_proposal_group(item, "approved")
             remove_media_file(item.get("path"))
+            if (
+                content_type == "text"
+                and item.get("category") == "story"
+                and chat_messages
+            ):
+                _record_published_story(
+                    item,
+                    [int(mid) for _, mid in chat_messages],
+                    [int(mid) for _, mid in channel_messages],
+                )
         result_suffix = (
             "✅ <b>Опубликовано (с подписью)</b>"
             if sig_line
