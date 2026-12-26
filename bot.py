@@ -1216,10 +1216,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             [
                 [
                     InlineKeyboardButton(
-                        "✅ Одобрить", callback_data=f"join:approve:{user.id}"
+                        "✅ Одобрить", callback_data=f"join:approve:{request_id}"
                     ),
                     InlineKeyboardButton(
-                        "❌ Отклонить", callback_data=f"join:reject:{user.id}"
+                        "❌ Отклонить", callback_data=f"join:reject:{request_id}"
                     ),
                 ]
             ]
@@ -3538,7 +3538,9 @@ async def handle_settings_action(query, action: str, context) -> None:
     if action == "pending":
         chat_id = query.message.chat.id
         pending_joins = [
-            r for r in join_requests.values() if r.get("status") == "pending"
+            (rid, r)
+            for rid, r in join_requests.items()
+            if r.get("status") == "pending"
         ]
         proposals = pending_proposals_unique()
         pending_complaints = [
@@ -3562,7 +3564,7 @@ async def handle_settings_action(query, action: str, context) -> None:
         await query.message.reply_text(overview, parse_mode=ParseMode.HTML)
 
         # --- Заявки на вступление ---
-        for request in pending_joins[:30]:
+        for request_id, request in pending_joins[:30]:
             user_id = request.get("user_id", "?")
             text = (
                 "🔐 <b>Новая заявка на вступление</b>\n\n"
@@ -3579,10 +3581,12 @@ async def handle_settings_action(query, action: str, context) -> None:
                 [
                     [
                         InlineKeyboardButton(
-                            "✅ Одобрить", callback_data=f"join:approve:{user_id}"
+                            "✅ Одобрить",
+                            callback_data=f"join:approve:{request_id}",
                         ),
                         InlineKeyboardButton(
-                            "❌ Отклонить", callback_data=f"join:reject:{user_id}"
+                            "❌ Отклонить",
+                            callback_data=f"join:reject:{request_id}",
                         ),
                     ]
                 ]
@@ -3798,6 +3802,13 @@ async def handle_join_action(
         return
 
     request_id, request = _active_join_request_by_payload(payload)
+
+    # Кнопка старого формату (payload = user_id) або нова (payload = request_id).
+    if request is None and join_requests.get(payload) is not None:
+        # Це конкретна заявка, яка вже не в статусі очікування.
+        await query.answer("Заявка уже обработана.", show_alert=True)
+        return
+
     user_id = _resolve_user_id(
         payload, query.message, request.get("user_id") if request else None
     )
@@ -3805,19 +3816,22 @@ async def handle_join_action(
         await query.answer("Некорректные данные заявки.", show_alert=True)
         return
 
-    if request is None and any(
-        r.get("user_id") == user_id and r.get("status") in ("approved", "rejected")
-        for r in join_requests.values()
-    ):
-        await query.answer("Заявка уже обработана.", show_alert=True)
-        return
+    if request is None:
+        # Старий формат payload=user_id: шукаємо активну заявку саме цього користувача.
+        request_id, request = _active_join_request(user_id)
+        if request is None and any(
+            r.get("user_id") == user_id
+            and r.get("status") in ("approved", "rejected")
+            for r in join_requests.values()
+        ):
+            await query.answer("Заявка уже обработана.", show_alert=True)
+            return
 
     await query.answer()
     if action == "approve":
         pending_rejections.pop(query.from_user.id, None)
     join_in_progress.add(key)
     try:
-        request_id, request = _active_join_request(user_id)
         if request is not None:
             request["status"] = "processing"
 
