@@ -1530,6 +1530,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await handle_admin_callback(query, action, payload, context)
         return
 
+    if category == "fallback":
+        await handle_fallback_callback(query, action, payload, context)
+        return
+
     if category == "complaint":
         await handle_complaint_action(query, action, payload, context)
         return
@@ -4547,6 +4551,400 @@ async def _rollback_published(
             )
 
 
+FALLBACK_TARGET_LABELS = {
+    "channel": "📢 Канал",
+    "chat_media": "💬 Чат: Медиа",
+    "chat_stories": "💬 Чат: Истории",
+}
+FALLBACK_TARGET_ORDER = ("channel", "chat_media", "chat_stories")
+
+
+def fallback_target_info(target: str) -> tuple[int | str, int | None] | None:
+    """Повертає (chat_id, thread_id) для напрямку або None, якщо напрямок не налаштований."""
+    if target == "channel":
+        if not CROSSPOST_CHANNEL_ID:
+            return None
+        return CROSSPOST_CHANNEL_ID, None
+    if target == "chat_media":
+        if not CHAT_ID or TOPIC_ID_MEDIA is None:
+            return None
+        return CHAT_ID, TOPIC_ID_MEDIA
+    if target == "chat_stories":
+        if not CHAT_ID or TOPIC_ID_STORIES is None:
+            return None
+        return CHAT_ID, TOPIC_ID_STORIES
+    return None
+
+
+def _fallback_configured_targets() -> list[str]:
+    return [t for t in FALLBACK_TARGET_ORDER if fallback_target_info(t) is not None]
+
+
+def _fallback_default_selection(item: dict) -> list[str]:
+    configured = _fallback_configured_targets()
+    selected: list[str] = []
+    if "channel" in configured:
+        selected.append("channel")
+    category_target = (
+        "chat_media" if item.get("category", "media") == "media" else "chat_stories"
+    )
+    if category_target in configured and category_target not in selected:
+        selected.append(category_target)
+    if not selected and configured:
+        selected.append(configured[0])
+    return selected
+
+
+def _fallback_prompt_text(item: dict, error: str | None = None) -> str:
+    error_text = str(error or item.get("fallback_error") or "неизвестная ошибка")
+    selected = [
+        t
+        for t in (item.get("fallback_selected") or [])
+        if t in FALLBACK_TARGET_LABELS
+    ]
+    lines = [
+        "⚠️ <b>Не удалось опубликовать предложение автоматически.</b>",
+        "",
+        f"Ошибка: <code>{html.escape(error_text)}</code>",
+        "",
+        "<b>Доступные направления:</b>",
+    ]
+    for target in FALLBACK_TARGET_ORDER:
+        label = FALLBACK_TARGET_LABELS[target]
+        if fallback_target_info(target) is None:
+            lines.append(f"• {label} — ❌ не настроен")
+        elif target in selected:
+            lines.append(f"• {label} — ✅ выбран")
+        else:
+            lines.append(f"• {label} — ⬜ не выбран")
+    if not _fallback_configured_targets():
+        lines += [
+            "",
+            "Ни одно направление не настроено. Проверьте <code>CROSSPOST_CHANNEL_ID</code>, "
+            "<code>CHAT_ID</code>, <code>TOPIC_ID_MEDIA</code>/<code>TOPIC_ID_STORIES</code>.",
+        ]
+    else:
+        lines += [
+            "",
+            "Выберите одно или несколько направлений кнопками ниже и нажмите "
+            "«Опубликовать выбранное».",
+        ]
+    return "\n".join(lines)
+
+
+def _fallback_prompt_keyboard(item: dict) -> InlineKeyboardMarkup | None:
+    proposal_id = item.get("id")
+    if not proposal_id:
+        return None
+    selected = set(item.get("fallback_selected") or [])
+    configured = _fallback_configured_targets()
+    if not configured:
+        return None
+    rows: list[list[InlineKeyboardButton]] = []
+    toggle_buttons = []
+    for target in configured:
+        mark = "☑️" if target in selected else "⬜"
+        toggle_buttons.append(
+            InlineKeyboardButton(
+                f"{mark} {FALLBACK_TARGET_LABELS[target]}",
+                callback_data=f"fallback:toggle:{proposal_id}:{target}",
+            )
+        )
+    # По дві кнопки в рядку для зручності.
+    for i in range(0, len(toggle_buttons), 2):
+        rows.append(toggle_buttons[i : i + 2])
+    count = len([t for t in selected if t in configured])
+    apply_label = "✅ Опубликовать выбранное"
+    if count:
+        apply_label += f" ({count})"
+    rows.append(
+        [
+            InlineKeyboardButton(
+                apply_label, callback_data=f"fallback:publish:{proposal_id}"
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+async def _sync_fallback_messages(
+    context: ContextTypes.DEFAULT_TYPE,
+    item: dict,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None,
+    exclude_ids: set[tuple[int, int]] | None = None,
+) -> None:
+    exclude_ids = exclude_ids or set()
+    for key in list(item.get("fallback_message_keys") or []):
+        ids = _parse_chat_message_key(str(key))
+        if ids is None or ids in exclude_ids:
+            continue
+        chat_id, message_id = ids
+        try:
+            await context.bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=reply_markup,
+            )
+        except TelegramError as exc:
+            logger.warning(
+                "Не вдалося оновити fallback-повідомлення %s:%s: %s",
+                chat_id,
+                message_id,
+                exc,
+            )
+
+
+async def _send_or_update_fallback_prompt(
+    context: ContextTypes.DEFAULT_TYPE, item: dict, error: str
+) -> None:
+    text = _fallback_prompt_text(item, error)
+    keyboard = _fallback_prompt_keyboard(item)
+    if item.get("fallback_message_keys"):
+        await _sync_fallback_messages(context, item, text, keyboard)
+        state.save()
+        return
+    for admin_id in sorted(ADMIN_IDS):
+        try:
+            msg = await context.bot.send_message(
+                chat_id=admin_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+            item.setdefault("fallback_message_keys", []).append(
+                f"{admin_id}:{msg.message_id}"
+            )
+        except TelegramError as exc:
+            logger.warning(
+                "Не вдалося надіслати fallback-підказку адміністратору %s: %s",
+                admin_id,
+                exc,
+            )
+    state.save()
+
+
+async def _handle_publish_failure(
+    context: ContextTypes.DEFAULT_TYPE, item: dict | None, error: str
+) -> None:
+    if item is None:
+        await notify_admins(
+            context,
+            "❌ <b>Не удалось опубликовать предложение.</b>\n\n"
+            f"Ошибка: <code>{html.escape(str(error))}</code>",
+        )
+        return
+    _prepare_proposal_for_view(item)
+    item["status"] = "pending"
+    item["fallback_error"] = str(error)
+    if not item.get("fallback_selected"):
+        item["fallback_selected"] = _fallback_default_selection(item)
+    state.save()
+    await _send_or_update_fallback_prompt(context, item, str(error))
+
+
+def _prepare_proposal_payload(item: dict) -> tuple[str, str, str | None, str | None, str | None]:
+    """Підготувати (content_type, full_text, file_input, sig_line, sig_caption)."""
+    content_type = item.get("content_type") or item.get("media_type")
+    text_parts = list(item.get("text_parts") or [])
+    if text_parts:
+        content_type = "text"
+    fmt = item.get("format", "anon")
+    sig = item.get("signature") if fmt == "signed" else None
+    sig_line = signature_line(sig)
+    sig_caption = html.escape(sig_line) if sig_line else None
+    full_text = ""
+    file_input: str | None = None
+    if content_type == "text":
+        full_text = "\n".join(text_parts)
+        if sig_line:
+            full_text = full_text + "\n\n" + sig_line
+        if not full_text.strip():
+            raise TelegramError("Текст предложения пуст")
+    else:
+        local_path = item.get("path")
+        if local_path and Path(local_path).is_file():
+            file_input = local_path
+        elif item.get("file_id"):
+            file_input = item.get("file_id")
+        if not content_type or not file_input:
+            raise TelegramError("Файл предложения не найден")
+    return content_type, full_text, file_input, sig_line, sig_caption
+
+
+def _find_proposal_by_id(proposal_id: str) -> dict | None:
+    for item in pending_media.values():
+        if str(item.get("id") or "") == str(proposal_id):
+            return item
+    return None
+
+
+async def handle_fallback_callback(
+    query, action: str, payload: str, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    if action not in ("toggle", "publish"):
+        await query.answer()
+        return
+
+    if action == "toggle":
+        proposal_id, _, target = payload.partition(":")
+        if target not in FALLBACK_TARGET_LABELS:
+            await query.answer("Неизвестное направление.", show_alert=True)
+            return
+        item = _find_proposal_by_id(proposal_id)
+        if item is None or _proposal_group_status(item) != "pending":
+            await query.answer("Предложение уже обработано.", show_alert=True)
+            return
+        if fallback_target_info(target) is None:
+            await query.answer("Это направление не настроено.", show_alert=True)
+            return
+        selected = [
+            t
+            for t in (item.get("fallback_selected") or [])
+            if t in FALLBACK_TARGET_LABELS
+        ]
+        if target in selected:
+            selected.remove(target)
+            toast = "Направление убрано"
+        else:
+            selected.append(target)
+            toast = "Направление выбрано"
+        item["fallback_selected"] = selected
+        state.save()
+        await query.answer(toast)
+        await _sync_fallback_messages(
+            context,
+            item,
+            _fallback_prompt_text(item),
+            _fallback_prompt_keyboard(item),
+        )
+        return
+
+    # publish
+    proposal_id = payload
+    item = _find_proposal_by_id(proposal_id)
+    if item is None or _proposal_group_status(item) != "pending":
+        await query.answer("Предложение уже обработано.", show_alert=True)
+        return
+    configured = _fallback_configured_targets()
+    selected = [
+        t
+        for t in (item.get("fallback_selected") or [])
+        if t in FALLBACK_TARGET_LABELS and t in configured
+    ]
+    if not selected:
+        await query.answer(
+            "Выберите хотя бы одно доступное направление.", show_alert=True
+        )
+        return
+    lock_key = f"fallback:{proposal_id}"
+    if lock_key in media_in_progress:
+        await query.answer("Публикация уже выполняется.", show_alert=True)
+        return
+    await query.answer()
+    media_in_progress.add(lock_key)
+    try:
+        try:
+            content_type, full_text, file_input, sig_line, sig_caption = (
+                _prepare_proposal_payload(item)
+            )
+            payload_error = None
+        except TelegramError as exc:
+            content_type = ""
+            full_text = ""
+            file_input = None
+            sig_line = None
+            sig_caption = None
+            payload_error = str(exc)
+
+        results: list[tuple[str, bool, str]] = []
+        successes: list[str] = []
+        if payload_error:
+            results = [(t, False, payload_error) for t in selected]
+        else:
+            for target in selected:
+                info = fallback_target_info(target)
+                label = FALLBACK_TARGET_LABELS.get(target, target)
+                if info is None:
+                    results.append((target, False, "направление не настроено"))
+                    continue
+                chat_id, thread_id = info
+                try:
+                    await _send_proposal_to_target(
+                        context,
+                        chat_id,
+                        thread_id,
+                        content_type,
+                        full_text,
+                        file_input,
+                        sig_line,
+                        sig_caption,
+                    )
+                    results.append((target, True, "опубликовано"))
+                    successes.append(target)
+                except TelegramError as exc:
+                    results.append((target, False, str(exc)))
+
+        lines = ["📦 <b>Результат публикации:</b>"]
+        for target, ok, message in results:
+            label = FALLBACK_TARGET_LABELS.get(target, target)
+            if ok:
+                lines.append(f"✅ {label}: опубликовано")
+            else:
+                lines.append(f"❌ {label}: {html.escape(str(message))}")
+        result_text = "\n".join(lines)
+
+        if successes:
+            item["status"] = "approved"
+            item["published_targets"] = successes
+            item["fallback_selected"] = []
+            item["fallback_error"] = ""
+            _mark_proposal_group(item, "approved")
+            remove_media_file(item.get("path"))
+            state.save()
+            await _sync_proposal_group(context, item, result_text)
+            await _sync_fallback_messages(context, item, result_text, None)
+
+            channel_ok = "channel" in successes
+            chat_ok = any(t.startswith("chat_") for t in successes)
+            if channel_ok and chat_ok:
+                where = " в канале и чате"
+            elif channel_ok:
+                where = " в канале"
+            else:
+                where = " в чате"
+            if content_type == "text":
+                user_text = f"✅ Ваше предложение опубликовано{where}"
+            else:
+                user_text = f"✅ Ваш материал опубликован{where}"
+            user_text += " с подписью." if sig_line else " анонимно, от имени бота."
+            recipient_id = item.get("user_id")
+            if isinstance(recipient_id, int):
+                try:
+                    await context.bot.send_message(chat_id=recipient_id, text=user_text)
+                except TelegramError as exc:
+                    logger.warning(
+                        "Не вдалося повідомити користувача %s: %s", recipient_id, exc
+                    )
+        else:
+            # Нічого не опубліковано — залишаємо кнопки для повтору/іншого вибору.
+            item["status"] = "pending"
+            item["fallback_selected"] = selected
+            item["fallback_error"] = "; ".join(
+                f"{FALLBACK_TARGET_LABELS.get(t, t)}: {m}" for t, _, m in results
+            )
+            state.save()
+            text = _fallback_prompt_text(item) + "\n\n" + result_text
+            await _sync_fallback_messages(
+                context, item, text, _fallback_prompt_keyboard(item)
+            )
+    finally:
+        media_in_progress.discard(lock_key)
+        state.save()
+
+
 async def handle_media_action(
     query, action: str, payload: str, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
@@ -4616,28 +5014,25 @@ async def handle_media_action(
             return
 
         # ----- Публикация -----
+        category = item.get("category", "media") if item else "media"
         if not CHAT_ID:
-            await notify_admins(
-                context,
-                "❌ <b>CHAT_ID не настроен.</b> Добавьте переменную среды "
-                "<code>CHAT_ID</code> (или <code>CHANNEL_ID</code>) с числовым ID чата/канала.",
+            await _handle_publish_failure(
+                context, item, "CHAT_ID не настроен (нужен для публикации в чат)"
             )
             return
 
         if not CROSSPOST_CHANNEL_ID:
-            await notify_admins(
-                context,
-                "❌ <b>CROSSPOST_CHANNEL_ID не настроен.</b>\n\n"
-                "Добавьте переменную среды <code>CROSSPOST_CHANNEL_ID</code> с ID канала/группы "
-                "для дублирования публикаций и нажмите «Опубликовать» ещё раз. "
-                "Публикация отменена, ничего не отправлено.",
+            await _handle_publish_failure(
+                context, item, "CROSSPOST_CHANNEL_ID не настроен (канал недоступен)"
             )
             return
 
-        category = item.get("category", "media") if item else "media"
         topic_id = target_topic_id(category)
         if topic_id is None:
-            await notify_admins(context, missing_topic_message(category))
+            env_name = "TOPIC_ID_MEDIA" if category == "media" else "TOPIC_ID_STORIES"
+            await _handle_publish_failure(
+                context, item, f"{env_name} не настроена (тема чата недоступна)"
+            )
             return
 
         fmt = item.get("format", "anon") if item else "anon"
@@ -4730,16 +5125,7 @@ async def handle_media_action(
             await _rollback_published(context, published)
             if item is not None:
                 item["status"] = "pending"
-            await notify_admins(
-                context,
-                "❌ <b>Не удалось опубликовать предложение. Публикация отменена, "
-                "ничего не отправлено.</b>\n\n"
-                f"Ошибка: <code>{html.escape(str(exc))}</code>\n\n"
-                "Проверьте: <code>CHAT_ID</code>, <code>CROSSPOST_CHANNEL_ID</code>, "
-                "темы <code>TOPIC_ID_MEDIA</code>/<code>TOPIC_ID_STORIES</code> "
-                "и права бота (администратор с правом публикации в чате и канале). "
-                "Затем нажмите «Опубликовать» ещё раз.",
-            )
+            await _handle_publish_failure(context, item, str(exc))
             return
 
         if content_type == "text":
