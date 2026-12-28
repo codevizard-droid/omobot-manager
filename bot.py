@@ -32,7 +32,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ChatMemberStatus, ParseMode
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -129,6 +129,17 @@ WEBHOOK_SECRET = (
 
 BASE_DIR = Path(__file__).resolve().parent
 STATE_FILE = Path(os.getenv("STATE_FILE", str(BASE_DIR / "data" / "state.json")))
+# JSON-манифест для серверного переносу повідомлень (copyMessage / copyMessages).
+EXPORT_MANIFEST_FILE = Path(
+    os.getenv("EXPORT_MANIFEST_FILE", "").strip()
+    or str(BASE_DIR / "export_for_bot.json")
+)
+# Локальний журнал уже перенесених unit_id (дублюється у State/Upstash).
+EXPORT_JOURNAL_FILE = Path(
+    os.getenv("EXPORT_JOURNAL_FILE", "").strip()
+    or str(STATE_FILE.parent / "export_journal.json")
+)
+MAX_EXPORT_FLOOD_RETRIES = 5
 MEDIA_DIR = Path(tempfile.gettempdir()) / "anon_media_bot"
 MAX_DOWNLOAD_SIZE = 20 * 1024 * 1024  # ліміт Bot API на getFile
 MAX_WELCOME_LENGTH = 3500
@@ -174,6 +185,8 @@ class State:
         self.patience_sessions: dict[int, dict] = {}
         # Опубліковані історії (для редагування/видалення): story_id -> {...}
         self.published_stories: dict[str, dict] = {}
+        # Журнал переносу повідомлень: unit_id -> {status, message_ids, copied_message_ids, ...}
+        self.export_journal: dict[str, dict] = {}
 
         # Upstash Redis REST (безкоштовний тариф, без картки)
         self.upstash_url = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
@@ -202,6 +215,7 @@ class State:
             "user_achievements": self.user_achievements,
             "patience_sessions": self.patience_sessions,
             "published_stories": self.published_stories,
+            "export_journal": self.export_journal,
         }
 
     def _apply_data(self, data: dict) -> None:
@@ -293,6 +307,19 @@ class State:
             for sid, story in saved_stories.items():
                 if isinstance(sid, str) and isinstance(story, dict):
                     self.published_stories[sid] = story
+
+        # Журнал переносу об'єднуємо (не очищаємо): статус "copied" незворотний,
+        # а локальний файл-журнал може містити свіжіші записи, ніж Redis.
+        saved_journal = data.get("export_journal")
+        if isinstance(saved_journal, dict):
+            for uid, entry in saved_journal.items():
+                if not isinstance(uid, str) or not isinstance(entry, dict):
+                    continue
+                existing = self.export_journal.get(uid)
+                if isinstance(existing, dict) and existing.get("status") == "copied":
+                    continue
+                if entry.get("status") == "copied" or existing is None:
+                    self.export_journal[uid] = entry
 
     def _load(self) -> None:
         try:
@@ -490,6 +517,7 @@ user_stats: dict[str, dict] = state.user_stats
 user_achievements: dict[str, dict] = state.user_achievements
 patience_sessions: dict[int, dict] = state.patience_sessions
 published_stories: dict[str, dict] = state.published_stories
+export_journal: dict[str, dict] = state.export_journal
 # user_id -> активний request_id (відновлюємо зі збережених заявок)
 user_join_request: dict[int, str] = {}
 
@@ -777,6 +805,11 @@ def settings_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("📖 Истории", callback_data="stories:menu"),
                 InlineKeyboardButton("🎯 Задания", callback_data="admin:tasks_menu"),
                 InlineKeyboardButton("🏆 Достижения", callback_data="admin:ach_menu"),
+            ],
+            [
+                InlineKeyboardButton(
+                    "📦 Перенос сообщений", callback_data="export:menu"
+                )
             ],
             [InlineKeyboardButton("📊 Статус", callback_data="settings:status")],
         ]
@@ -1548,6 +1581,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if category == "stories":
         await handle_stories_callback(query, action, payload, context)
+        return
+
+    if category == "export":
+        await handle_export_callback(query, action, payload, context)
         return
 
     if category == "complaint":
@@ -3825,6 +3862,624 @@ async def handle_stories_callback(
         return
 
     await query.answer()
+
+
+# ---------------------------------------------------------------------------
+# Перенос сообщений из JSON-манифеста (copyMessage / copyMessages)
+# ---------------------------------------------------------------------------
+
+export_running: bool = False
+_export_task: asyncio.Task | None = None
+
+_EXPORT_FATAL_MARKERS = (
+    "chat not found",
+    "chat_not_found",
+    "peer_id_invalid",
+    "chat_admin_required",
+    "not enough rights",
+    "have no rights",
+    "chat_write_forbidden",
+    "bot was kicked",
+    "bot is not a member",
+    "bot was blocked",
+    "user is deactivated",
+    "message thread not found",
+    "message_thread_invalid",
+    "topic_deleted",
+    "topic_closed",
+    "thread not found",
+)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _to_export_chat_ref(value) -> int | str | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    return parse_chat_ref(str(value))
+
+
+def _to_export_int(value) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def load_export_manifest(path: Path | None = None) -> dict:
+    """Прочитати й нормалізувати export_for_bot.json.
+
+    Очікувана структура:
+    {
+      "source_chat_id": -100...,
+      "target_chat_id": -100...,
+      "target_topic_id": 123 | null,
+      "items": [{"unit_id": "...", "message_ids": [1, 2, ...]}, ...]
+    }
+    """
+    path = path or EXPORT_MANIFEST_FILE
+    if not path.exists():
+        raise ValueError(
+            f"Файл манифеста не найден: {path.name}. "
+            "Положите export_for_bot.json в папку проекта рядом с bot.py."
+        )
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Не удалось прочитать JSON ({path.name}): {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(
+            "JSON-манифест должен быть объектом с полями source_chat_id, "
+            "target_chat_id, target_topic_id и items."
+        )
+
+    source = _to_export_chat_ref(raw.get("source_chat_id"))
+    target = _to_export_chat_ref(raw.get("target_chat_id"))
+    if source is None or target is None:
+        raise ValueError(
+            "В манифесте не указаны или некорректны source_chat_id и/или target_chat_id."
+        )
+
+    topic_raw = raw.get("target_topic_id")
+    topic: int | None = None
+    if topic_raw not in (None, ""):
+        topic = _to_export_int(topic_raw)
+        if topic is None:
+            raise ValueError("target_topic_id должен быть числом или null.")
+
+    items_raw = raw.get("items")
+    if not isinstance(items_raw, list):
+        raise ValueError("Поле items в манифесте должно быть списком.")
+
+    items: list[dict] = []
+    seen_units: set[str] = set()
+    for index, entry in enumerate(items_raw):
+        if not isinstance(entry, dict):
+            logger.warning("export: элемент #%s пропущен — это не объект", index)
+            continue
+
+        unit_raw = entry.get("unit_id")
+        unit_id = str(unit_raw).strip() if unit_raw is not None else ""
+
+        ids_raw = entry.get("message_ids")
+        if ids_raw is None and entry.get("message_id") is not None:
+            ids_raw = [entry.get("message_id")]
+        if not isinstance(ids_raw, list):
+            ids_raw = [ids_raw] if ids_raw is not None else []
+        message_ids: list[int] = []
+        for value in ids_raw:
+            message_id = _to_export_int(value)
+            if message_id is not None and message_id not in message_ids:
+                message_ids.append(message_id)
+
+        if not unit_id:
+            if message_ids:
+                unit_id = "auto:" + ",".join(str(x) for x in message_ids)
+            else:
+                unit_id = f"auto:index:{index}"
+        if unit_id in seen_units:
+            logger.warning(
+                "export: повторный unit_id=%s в манифесте (#%s) пропущен",
+                unit_id,
+                index,
+            )
+            continue
+        seen_units.add(unit_id)
+        items.append(
+            {
+                "unit_id": unit_id,
+                "message_ids": message_ids,
+                "index": index,
+            }
+        )
+
+    return {
+        "source_chat_id": source,
+        "target_chat_id": target,
+        "target_topic_id": topic,
+        "items": items,
+        "path": str(path),
+    }
+
+
+def _load_export_journal_file() -> None:
+    """Підхопити локальний файл-журнал (якщо він є), не перетираючи свіжіші дані стану."""
+    try:
+        if not EXPORT_JOURNAL_FILE.exists():
+            return
+        data = json.loads(EXPORT_JOURNAL_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "export: не удалось прочитать журнал %s: %s", EXPORT_JOURNAL_FILE, exc
+        )
+        return
+    if not isinstance(data, dict):
+        return
+    merged = 0
+    for unit_id, entry in data.items():
+        if not isinstance(unit_id, str) or not isinstance(entry, dict):
+            continue
+        existing = export_journal.get(unit_id)
+        if isinstance(existing, dict) and existing.get("status") == "copied":
+            continue
+        if entry.get("status") == "copied" or existing is None:
+            export_journal[unit_id] = entry
+            merged += 1
+    if merged:
+        logger.info("export: из журнала подхвачено записей: %s", merged)
+
+
+def _save_export_journal_file() -> None:
+    try:
+        EXPORT_JOURNAL_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = EXPORT_JOURNAL_FILE.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps(export_journal, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        tmp.replace(EXPORT_JOURNAL_FILE)
+    except (OSError, ValueError, TypeError) as exc:
+        logger.error(
+            "export: не удалось записать журнал %s: %s", EXPORT_JOURNAL_FILE, exc
+        )
+
+
+def _unique_export_items(manifest: dict) -> list[dict]:
+    seen: set[str] = set()
+    result: list[dict] = []
+    for item in manifest.get("items", []):
+        unit_id = str(item.get("unit_id"))
+        if unit_id in seen:
+            continue
+        seen.add(unit_id)
+        result.append(item)
+    return result
+
+
+def _export_counts(manifest: dict) -> dict:
+    copied = failed = pending = 0
+    for item in _unique_export_items(manifest):
+        entry = export_journal.get(item.get("unit_id"))
+        if isinstance(entry, dict) and entry.get("status") == "copied":
+            copied += 1
+        elif isinstance(entry, dict) and entry.get("status") == "failed":
+            failed += 1
+        else:
+            pending += 1
+    return {
+        "copied": copied,
+        "failed": failed,
+        "pending": pending,
+        "total": len(_unique_export_items(manifest)),
+    }
+
+
+def _export_target_text(manifest: dict) -> str:
+    text = f"<code>{html.escape(str(manifest['target_chat_id']))}</code>"
+    topic = manifest.get("target_topic_id")
+    if topic is not None:
+        text += f", тема <code>{topic}</code>"
+    else:
+        text += " (без темы)"
+    return text
+
+
+def _retry_after_seconds(exc: RetryAfter) -> float:
+    value = exc.retry_after
+    if isinstance(value, timedelta):
+        return max(0.0, value.total_seconds())
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        return 1.0
+
+
+def _is_fatal_export_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    # Помилки окремого повідомлення/юніта не зупиняють увесь перенос.
+    if (
+        "message to copy not found" in text
+        or "message not found" in text
+        or "message_id_invalid" in text
+    ):
+        return False
+    return any(marker in text for marker in _EXPORT_FATAL_MARKERS)
+
+
+async def _copy_export_unit(
+    context: ContextTypes.DEFAULT_TYPE,
+    manifest: dict,
+    message_ids: list[int],
+    unit_id: str,
+    on_wait=None,
+) -> list[int]:
+    """Серверно скопіювати один unit. FloodWait (RetryAfter) — чекаємо й повторюємо."""
+    bot = context.bot
+    kwargs: dict = {
+        "chat_id": manifest["target_chat_id"],
+        "from_chat_id": manifest["source_chat_id"],
+        "message_thread_id": manifest["target_topic_id"],
+    }
+    attempts = 0
+    while True:
+        try:
+            if len(message_ids) == 1:
+                result = await bot.copy_message(
+                    message_id=message_ids[0], **kwargs
+                )
+                return [int(result.message_id)]
+            result = await bot.copy_messages(
+                message_ids=list(message_ids), **kwargs
+            )
+            return [int(item.message_id) for item in result]
+        except RetryAfter as exc:
+            attempts += 1
+            if attempts > MAX_EXPORT_FLOOD_RETRIES:
+                raise
+            seconds = _retry_after_seconds(exc)
+            logger.warning(
+                "export: FloodWait %.0f с (unit_id=%s, попытка %s/%s)",
+                seconds,
+                unit_id,
+                attempts,
+                MAX_EXPORT_FLOOD_RETRIES,
+            )
+            if on_wait is not None:
+                await on_wait(
+                    f"⏳ FloodWait: ждём {seconds:.0f} с… "
+                    f"(unit <code>{html.escape(unit_id)}</code>, "
+                    f"попытка {attempts}/{MAX_EXPORT_FLOOD_RETRIES})"
+                )
+            await asyncio.sleep(seconds)
+
+
+async def _run_export_import(
+    context: ContextTypes.DEFAULT_TYPE,
+    status_chat_id: int,
+    status_message_id: int,
+    manifest: dict,
+) -> None:
+    global export_running, _export_task
+    started = time.monotonic()
+    last_edit = 0.0
+    stats: dict = {
+        "copied": 0,
+        "skipped": 0,
+        "failed": 0,
+        "failed_units": [],
+        "fatal": None,
+    }
+    items: list[dict] = manifest["items"]
+    total = len(items)
+    source = manifest["source_chat_id"]
+    target = manifest["target_chat_id"]
+    topic = manifest["target_topic_id"]
+
+    header_lines = [
+        "⏳ <b>Перенос сообщений</b>",
+        f"Источник: <code>{html.escape(str(source))}</code>",
+        f"Куда: {_export_target_text(manifest)}",
+        f"Всего unit'ов: {total}",
+    ]
+
+    async def render(detail: str = "", force: bool = False) -> None:
+        nonlocal last_edit
+        now = time.monotonic()
+        if not force and (now - last_edit) < 2.0:
+            return
+        last_edit = now
+        done = stats["copied"] + stats["skipped"] + stats["failed"]
+        lines = header_lines + [
+            f"Обработано: <b>{done}/{total}</b>",
+            f"✅ перенесено: <b>{stats['copied']}</b>",
+            f"⏭ пропущено (уже были в журнале): <b>{stats['skipped']}</b>",
+            f"❌ ошибок: <b>{stats['failed']}</b>",
+        ]
+        if detail:
+            lines += ["", detail]
+        try:
+            await context.bot.edit_message_text(
+                chat_id=status_chat_id,
+                message_id=status_message_id,
+                text="\n".join(lines),
+                parse_mode=ParseMode.HTML,
+            )
+        except RetryAfter:
+            pass
+        except TelegramError as exc:
+            logger.warning("export: не удалось обновить статус: %s", exc)
+
+    async def notify_wait(detail: str) -> None:
+        await render(detail, force=True)
+
+    try:
+        await render(force=True)
+        for item in items:
+            unit_id = str(item.get("unit_id"))
+            existing = export_journal.get(unit_id)
+            if isinstance(existing, dict) and existing.get("status") == "copied":
+                stats["skipped"] += 1
+                await render()
+                continue
+
+            message_ids = item.get("message_ids") or []
+            if not message_ids:
+                stats["failed"] += 1
+                stats["failed_units"].append(unit_id)
+                export_journal[unit_id] = {
+                    "status": "failed",
+                    "unit_id": unit_id,
+                    "error": "пустой message_ids",
+                    "failed_at": _utc_now_iso(),
+                }
+                _save_export_journal_file()
+                state.save()
+                logger.error(
+                    "export: unit_id=%s пропущен — пустой message_ids", unit_id
+                )
+                await render()
+                continue
+
+            try:
+                copied_ids = await _copy_export_unit(
+                    context,
+                    manifest,
+                    message_ids,
+                    unit_id,
+                    on_wait=notify_wait,
+                )
+            except TelegramError as exc:
+                error_text = str(exc)
+                stats["failed"] += 1
+                stats["failed_units"].append(unit_id)
+                export_journal[unit_id] = {
+                    "status": "failed",
+                    "unit_id": unit_id,
+                    "message_ids": list(message_ids),
+                    "error": error_text[:500],
+                    "failed_at": _utc_now_iso(),
+                }
+                _save_export_journal_file()
+                state.save()
+                logger.error(
+                    "export: unit_id=%s (message_ids=%s) не перенесён: %s",
+                    unit_id,
+                    message_ids,
+                    exc,
+                )
+                if _is_fatal_export_error(exc):
+                    stats["fatal"] = f"unit_id={unit_id}: {error_text[:300]}"
+                    break
+                await render(
+                    "⚠️ Последняя ошибка "
+                    f"(<code>{html.escape(unit_id)}</code>): "
+                    f"{html.escape(error_text[:200])}",
+                    force=True,
+                )
+                continue
+
+            export_journal[unit_id] = {
+                "status": "copied",
+                "unit_id": unit_id,
+                "source_chat_id": source,
+                "target_chat_id": target,
+                "target_topic_id": topic,
+                "message_ids": list(message_ids),
+                "copied_message_ids": copied_ids,
+                "copied_at": _utc_now_iso(),
+                "error": None,
+            }
+            stats["copied"] += 1
+            _save_export_journal_file()
+            state.save()
+            logger.info(
+                "export: unit_id=%s перенесён (%s сообщений)",
+                unit_id,
+                len(copied_ids),
+            )
+            await render(f"Последний: <code>{html.escape(unit_id)}</code>")
+
+        elapsed = int(time.monotonic() - started)
+        title = (
+            "⚠️ <b>Перенос остановлен</b>"
+            if stats["fatal"]
+            else "✅ <b>Перенос завершён</b>"
+        )
+        lines = [title, ""]
+        lines.append(f"✅ перенесено: <b>{stats['copied']}</b>")
+        lines.append(f"⏭ пропущено (уже были в журнале): <b>{stats['skipped']}</b>")
+        lines.append(f"❌ ошибок: <b>{stats['failed']}</b>")
+        lines.append(f"Всего unit'ов в манифесте: {total}")
+        lines.append(f"Время: {elapsed} с")
+        if stats["fatal"]:
+            lines += [
+                "",
+                "⛔ <b>Причина остановки:</b>",
+                f"<code>{html.escape(stats['fatal'])}</code>",
+                "Остальные unit'ы не обработаны и остаются в ожидании.",
+            ]
+        failed_units = stats["failed_units"]
+        if failed_units:
+            shown = failed_units[:30]
+            lines += [
+                "",
+                "❌ <b>Не перенесены unit_id:</b>",
+                "<code>" + html.escape(", ".join(shown)) + "</code>",
+            ]
+            if len(failed_units) > 30:
+                lines.append(f"…и ещё {len(failed_units) - 30}.")
+
+        lines += [
+            "",
+            "Удачные unit_id записаны в журнал и будут пропущены при повторном запуске.",
+        ]
+        if stats["failed"] or stats["fatal"]:
+            keyboard = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "🔁 Повторить неудачные", callback_data="export:run"
+                        )
+                    ],
+                    [InlineKeyboardButton("🔄 Обновить", callback_data="export:menu")],
+                ]
+            )
+        else:
+            keyboard = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("🔄 Обновить", callback_data="export:menu")]]
+            )
+        try:
+            await context.bot.edit_message_text(
+                chat_id=status_chat_id,
+                message_id=status_message_id,
+                text="\n".join(lines),
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+        except TelegramError as exc:
+            logger.warning("export: не удалось отправить итог: %s", exc)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("export: критическая ошибка переноса: %s", exc, exc_info=True)
+        try:
+            await context.bot.edit_message_text(
+                chat_id=status_chat_id,
+                message_id=status_message_id,
+                text=(
+                    "❌ <b>Перенос прерван из-за внутренней ошибки</b>\n"
+                    f"<code>{html.escape(str(exc))}</code>"
+                ),
+                parse_mode=ParseMode.HTML,
+            )
+        except TelegramError:
+            pass
+    finally:
+        export_running = False
+        _export_task = None
+
+
+def _export_menu_view() -> tuple[str, InlineKeyboardMarkup]:
+    lines = ["📦 <b>Перенос сообщений</b>", ""]
+    try:
+        manifest = load_export_manifest()
+    except ValueError as exc:
+        lines += [
+            "❌ <code>" + html.escape(str(exc)) + "</code>",
+            "",
+            "Положите <code>export_for_bot.json</code> в папку проекта рядом с "
+            "<code>bot.py</code> (при деплое на Render файл должен быть в "
+            "репозитории) и нажмите «Обновить».",
+        ]
+        return "\n".join(lines), InlineKeyboardMarkup(
+            [[InlineKeyboardButton("🔄 Обновить", callback_data="export:menu")]]
+        )
+
+    counts = _export_counts(manifest)
+    lines += [
+        f"Файл: <code>{html.escape(EXPORT_MANIFEST_FILE.name)}</code> ✅ найден",
+        f"Источник: <code>{html.escape(str(manifest['source_chat_id']))}</code>",
+        f"Куда: {_export_target_text(manifest)}",
+        f"Всего unit'ов: <b>{counts['total']}</b>",
+        f"✅ уже перенесено: <b>{counts['copied']}</b>",
+        f"❌ с ошибками: <b>{counts['failed']}</b>",
+        f"⏳ ожидают: <b>{counts['pending']}</b>",
+    ]
+    if export_running:
+        lines += ["", "⏳ Перенос выполняется…"]
+    lines += [
+        "",
+        "Перенос копирует сообщения серверно (copyMessage / copyMessages) "
+        "от имени бота в указанный чат и тему. Уже перенесённые unit_id "
+        "повторно не копируются.",
+        "Бот должен иметь доступ к чату-источнику и право публикации "
+        "в целевом чате/теме.",
+    ]
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "▶️ Запустить / повторить перенос", callback_data="export:run"
+                )
+            ],
+            [InlineKeyboardButton("🔄 Обновить", callback_data="export:menu")],
+        ]
+    )
+    return "\n".join(lines), keyboard
+
+
+async def handle_export_callback(
+    query, action: str, payload: str, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    global export_running, _export_task
+
+    if action == "menu":
+        await query.answer()
+        text, keyboard = _export_menu_view()
+        await query.message.reply_text(
+            text, parse_mode=ParseMode.HTML, reply_markup=keyboard
+        )
+        return
+
+    if action == "run":
+        if export_running:
+            await query.answer("Перенос уже выполняется.", show_alert=True)
+            return
+        try:
+            manifest = load_export_manifest()
+        except ValueError as exc:
+            await query.answer("Ошибка манифеста.", show_alert=True)
+            await query.message.reply_text(
+                "❌ <b>Не удалось запустить перенос</b>\n\n"
+                f"<code>{html.escape(str(exc))}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        await query.answer("Перенос запущен.")
+        chat_id = query.message.chat.id
+        status = await query.message.reply_text(
+            "⏳ <b>Перенос сообщений запущен…</b>",
+            parse_mode=ParseMode.HTML,
+        )
+        export_running = True
+        _export_task = asyncio.create_task(
+            _run_export_import(context, chat_id, status.message_id, manifest)
+        )
+        return
+
+    await query.answer()
+
+
+_load_export_journal_file()
 
 
 async def handle_settings_action(query, action: str, context) -> None:
